@@ -133,7 +133,7 @@ const main = async (): Promise<void> => {
 
     // Load data
     const entriesPath = path.join(__dirname, "ysws_entries.json");
-    const graphPath = path.join(__dirname, "graph.json");
+    const graphPath = path.join(__dirname, "..", "generated", "render-graph.json");
 
     const entriesRaw = fs.readFileSync(entriesPath, "utf-8");
     const entries: YswsEntry[] = JSON.parse(entriesRaw);
