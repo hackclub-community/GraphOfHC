@@ -55,9 +55,11 @@ const DEFAULT_RADIUS_SCALE = 1.3;
 const DEFAULT_SPACING = 1.2;
 const DEFAULT_LAYOUT_MODE = "force";
 const DEFAULT_LAYOUT_ITERATIONS = 180;
-const DEFAULT_LAYOUT_SEED = 42;
+const DEFAULT_LAYOUT_SEED = 2702;
 const DEFAULT_REPULSION_SAMPLES = 10;
-
+const DEFAULT_REPULSION_SCALE = 1;
+const DEFAULT_INWARD_GRAVITY = 0.4;
+const DEFAULT_EDGE_PULL = 0.0;
 const getArgValue = (name: string): string | undefined => {
   const prefix = `--${name}=`;
   const arg = process.argv.find((value) => value.startsWith(prefix));
@@ -127,6 +129,37 @@ const createRng = (seed: number): (() => number) => {
   };
 };
 
+const createProgressBar = (total: number) => {
+  const barWidth = 28;
+  let lastRendered = -1;
+
+  const render = (current: number) => {
+    if (total <= 0) {
+      return;
+    }
+
+    const clamped = Math.min(total, Math.max(0, current));
+    const progress = clamped / total;
+    const filled = Math.round(progress * barWidth);
+    const percent = Math.round(progress * 100);
+
+    if (percent === lastRendered) {
+      return;
+    }
+    lastRendered = percent;
+
+    const bar = "=".repeat(filled) + " ".repeat(Math.max(0, barWidth - filled));
+    process.stdout.write(`\rLayout progress [${bar}] ${percent}%`);
+  };
+
+  const finish = () => {
+    render(total);
+    process.stdout.write("\n");
+  };
+
+  return { render, finish };
+};
+
 const forceDirectedLayout = (
   nodeIds: string[],
   graph: Graph,
@@ -137,7 +170,9 @@ const forceDirectedLayout = (
   seed: number,
   repulsionSamples: number,
   spacing: number,
-  edgePull: number
+  edgePull: number,
+  repulsionScale: number,
+  inwardGravity: number
 ): Map<string, { x: number; y: number }> => {
   const count = nodeIds.length;
   const result = new Map<string, { x: number; y: number }>();
@@ -192,6 +227,7 @@ const forceDirectedLayout = (
   const k = Math.sqrt(area / count) * spacing;
   const maxStep = Math.max(1, k * 0.4);
   const sampleCount = Math.max(2, Math.min(count - 1, repulsionSamples));
+  const progressBar = createProgressBar(iterations);
 
   const weightedDegrees = new Array<number>(count).fill(0);
   for (const edge of allEdges) {
@@ -200,6 +236,9 @@ const forceDirectedLayout = (
   }
 
   for (let iter = 0; iter < iterations; iter += 1) {
+    if (iterations > 1) {
+      progressBar.render(iter + 1);
+    }
     const dispX = new Array<number>(count).fill(0);
     const dispY = new Array<number>(count).fill(0);
 
@@ -221,7 +260,7 @@ const forceDirectedLayout = (
         }
 
         const dist = Math.sqrt(distSq);
-        const force = (k * k) / Math.max(dist, 0.01);
+        const force = ((k * k) / Math.max(dist, 0.01)) * repulsionScale;
         const ux = dx / dist;
         const uy = dy / dist;
 
@@ -257,14 +296,28 @@ const forceDirectedLayout = (
     const centerY = height / 2;
     const maxRadius = Math.max(1, Math.min(usableWidth, usableHeight) / 2);
     const tunedEdgePull = edgePull;
+    const tunedInwardGravity = inwardGravity;
     for (let i = 0; i < count; i += 1) {
+      // Degree-aware scaling: reduce outward pull for low-degree nodes and
+      // increase inward gravity for isolates so pairs / singletons don't drift to bounds.
+      const degreeAlpha = 1; // smoothing factor — higher makes degree effect gentler
       const dx = positions[i].x - centerX;
       const dy = positions[i].y - centerY;
       const dist = Math.max(0.001, Math.sqrt(dx * dx + dy * dy));
       const normalized = clamp(dist / maxRadius, 0, 1);
-      const force = tunedEdgePull * normalized * normalized;
-      dispX[i] += (dx / dist) * force;
-      dispY[i] += (dy / dist) * force;
+
+      // degreeFactor in [0,1], near 0 for isolates, near 1 for hubs
+      const degree = weightedDegrees[i] ?? 0;
+      const degreeFactor = degree / (degree + degreeAlpha);
+
+      let outwardForce = tunedEdgePull * normalized * normalized * degreeFactor;
+      dispX[i] += (dx / dist) * outwardForce;
+      dispY[i] += (dy / dist) * outwardForce;
+
+      // inward gravity applies stronger to low-degree nodes (1 - degreeFactor)
+      const inwardForce = tunedInwardGravity * normalized * (1 - degreeFactor);
+      dispX[i] -= (dx / dist) * inwardForce;
+      dispY[i] -= (dy / dist) * inwardForce;
     }
 
     const progress = iter / Math.max(1, iterations - 1);
@@ -288,6 +341,10 @@ const forceDirectedLayout = (
     });
   }
 
+  if (iterations > 1) {
+    progressBar.finish();
+  }
+
   return result;
 };
 
@@ -308,7 +365,9 @@ const main = (): void => {
     2,
     Math.floor(toNumber(getArgValue("repulsionSamples"), DEFAULT_REPULSION_SAMPLES))
   );
-  const edgePull = Math.max(0, toNumber(getArgValue("edgePull"), 0.0035));
+  const repulsionScale = Math.max(0, toNumber(getArgValue("repulsionScale"), DEFAULT_REPULSION_SCALE));
+  const inwardGravity = Math.max(0, toNumber(getArgValue("inwardGravity"), DEFAULT_INWARD_GRAVITY));
+  const edgePull = Math.max(0, toNumber(getArgValue("edgePull"),DEFAULT_EDGE_PULL));
   const maxNeighbors = Math.max(1, Math.floor(toNumber(getArgValue("maxNeighbors"), 20)));
 
   if (width <= 0 || height <= 0) {
@@ -354,7 +413,9 @@ const main = (): void => {
           layoutSeed,
           repulsionSamples,
           spacing,
-          edgePull
+          edgePull,
+          repulsionScale,
+          inwardGravity
         )
       : new Map<string, { x: number; y: number }>();
 
