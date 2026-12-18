@@ -54,12 +54,13 @@ const DEFAULT_PADDING = 120;
 const DEFAULT_RADIUS_SCALE = 1.3;
 const DEFAULT_SPACING = 1.2;
 const DEFAULT_LAYOUT_MODE = "force";
-const DEFAULT_LAYOUT_ITERATIONS = 180;
+const DEFAULT_LAYOUT_ITERATIONS = 280;
 const DEFAULT_LAYOUT_SEED = 2702;
-const DEFAULT_REPULSION_SAMPLES = 10;
-const DEFAULT_REPULSION_SCALE = 1;
+const DEFAULT_REPULSION_SAMPLES = 30;
+const DEFAULT_REPULSION_SCALE = 25;
 const DEFAULT_INWARD_GRAVITY = 0.4;
-const DEFAULT_EDGE_PULL = 0.0;
+const DEFAULT_EDGE_PULL = 15;
+const DEFAULT_MAX_NEIGHBORS = 5;
 const getArgValue = (name: string): string | undefined => {
   const prefix = `--${name}=`;
   const arg = process.argv.find((value) => value.startsWith(prefix));
@@ -74,7 +75,7 @@ const toNumber = (value: string | undefined, fallback: number): number => {
 const round = (value: number, precision = 2): number => {
   const factor = 10 ** precision;
   return Math.round(value * factor) / factor;
-};
+};0
 
 const clamp = (value: number, min: number, max: number): number => {
   return Math.min(max, Math.max(min, value));
@@ -283,7 +284,7 @@ const forceDirectedLayout = (
 
       const normalizedWeight = clamp(edge.w, 0, 1);
       const targetLength = k * (1.25 - 0.85 * normalizedWeight);
-      const pull = ((dist - targetLength) * (0.08 + normalizedWeight * 0.18));
+      const pull = ((dist - targetLength) * (0.08 + normalizedWeight * 0.38));
 
       dispX[edge.a] -= ux * pull;
       dispY[edge.a] -= uy * pull;
@@ -368,7 +369,7 @@ const main = (): void => {
   const repulsionScale = Math.max(0, toNumber(getArgValue("repulsionScale"), DEFAULT_REPULSION_SCALE));
   const inwardGravity = Math.max(0, toNumber(getArgValue("inwardGravity"), DEFAULT_INWARD_GRAVITY));
   const edgePull = Math.max(0, toNumber(getArgValue("edgePull"),DEFAULT_EDGE_PULL));
-  const maxNeighbors = Math.max(1, Math.floor(toNumber(getArgValue("maxNeighbors"), 20)));
+  const maxNeighbors = Math.max(1, Math.floor(toNumber(getArgValue("maxNeighbors"),DEFAULT_MAX_NEIGHBORS)));
 
   if (width <= 0 || height <= 0) {
     console.error("Width and height must be greater than 0.");
