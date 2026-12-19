@@ -3,13 +3,13 @@ declare const require: (moduleName: "fs") => {
 };
 const fs = require("fs");
 
-interface CSR {
+export interface CSR {
     neighbors: number[];
     offsets: number[];
     weights: number[];
 }
 
-interface Graph {
+export interface Graph {
     nodeIdToIndex: Record<string, number>;
     nodeIndexToId: string[];
     CSR: CSR;
@@ -51,6 +51,7 @@ function adjListToCSR(adjList: number[][], weightList: number[][]): CSR {
     return { neighbors, offsets, weights };
 }
 
+
 function transformGraph(graphData: GraphJSON): Graph {
     const entries = Object.entries(graphData);
     const nodeCount = entries.length;
@@ -68,16 +69,37 @@ function transformGraph(graphData: GraphJSON): Graph {
     const weightList: number[][] = Array.from({ length: nodeCount }, () => []);
 
     for (let i = 0; i < nodeCount; i++) {
-        const [nodeId, neighbors] = entries[i];
+        const [nodeId, edges] = entries[i];
         const nodeIdx = nodeIdToIndex[nodeId];
 
-        for (const edge of neighbors) {
+        
+        const uniqueEdges = new Map<number, number>();
+
+        for (const edge of edges) {
             const targetIdx = nodeIdToIndex[edge.id];
+
             if (targetIdx === undefined) {
-                throw new Error(`Unknown neighbor id "${edge.id}" referenced by node "${nodeId}".`);
+                throw new Error(
+                    `Unknown neighbor id "${edge.id}" referenced by node "${nodeId}".`
+                );
             }
+
+
+            if (targetIdx === nodeIdx) continue;
+
+            const previousWeight = uniqueEdges.get(targetIdx);
+
+            if (
+                previousWeight === undefined ||
+                edge.weight > previousWeight
+            ) {
+                uniqueEdges.set(targetIdx, edge.weight);
+            }
+        }
+
+        for (const [targetIdx, weight] of uniqueEdges) {
             adjList[nodeIdx].push(targetIdx);
-            weightList[nodeIdx].push(edge.weight);
+            weightList[nodeIdx].push(weight);
         }
     }
 

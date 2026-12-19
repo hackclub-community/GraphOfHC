@@ -1,1 +1,1 @@
-export const DEFAULT_GRAPH_INPUT = "generated/graph.json"
+export const DEFAULT_GRAPH_INPUT = "../generated/graph.json"
