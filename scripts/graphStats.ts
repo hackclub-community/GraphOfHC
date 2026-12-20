@@ -133,6 +133,6 @@ export const main = (graphPath: string): Graph => {
     const graphData = loadGraph(graphPath);
     return transformGraph(graphData);
 };
-const data = main("../generated/trimmed_graph_top_30.json");
+const data = main("../generated/graph.json");
 console.log("Graph Metadata:")
 console.log(data.Metadata)
