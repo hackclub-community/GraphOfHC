@@ -31,7 +31,7 @@ function appendAll(target: number[], source: readonly number[]): void {
     }
 }
 
-function adjListToCSR(adjList: number[][], weightList: number[][]): CSR {
+export function adjListToCSR(adjList: number[][], weightList: number[][]): CSR {
     const nodeCount = adjList.length;
     const neighbors: number[] = [];
     const weights: number[] = [];
