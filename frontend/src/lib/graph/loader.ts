@@ -101,16 +101,20 @@ export function startGraphLoad(
 				destroy
 			};
 
-			worker.onerror = null;
 			resolveLoad(loaded);
 		}
 	};
 
 	worker.onerror = (event) => {
-		if (settled) return;
+		const message = event.message || 'Graph loader worker failed.';
+		if (settled) {
+			rejectPendingMeta(new Error(message));
+			destroy();
+			return;
+		}
 		settled = true;
 		destroy();
-		rejectLoad(new Error(event.message || 'Graph loader worker failed.'));
+		rejectLoad(new Error(message));
 	};
 
 	onProgress?.({ stage: 'Opening source file' });

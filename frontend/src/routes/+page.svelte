@@ -202,7 +202,10 @@
 		const url = useAlternateFile ? '/render-graph-alternate.json' : '/render-graph.json';
 		const handle: GraphLoadHandle = startGraphLoad(url, currentGeneration, (progress) => {
 			if (currentGeneration !== generation) return;
-			loadStage = progress.stage;
+			loadStage =
+				progress.percent !== undefined
+					? `${progress.stage} ${Math.round(progress.percent * 100)}%`
+					: progress.stage;
 		});
 		activeCancel = handle.cancel;
 
@@ -393,12 +396,25 @@
 			class="absolute flex items-center justify-center h-screen w-screen bg-black/95 text-white p-6 z-500 flex-col gap-4 text-center"
 		>
 			<span class="max-w-2xl">{loadError}</span>
-			<button
-				class="rounded border border-gray-500 px-4 py-2 text-sm hover:bg-gray-800"
-				onclick={() => void loadGraphData()}
-			>
-				Try again
-			</button>
+			<div class="flex gap-3">
+				<button
+					class="rounded border border-gray-500 px-4 py-2 text-sm hover:bg-gray-800"
+					onclick={() => void loadGraphData()}
+				>
+					Try again
+				</button>
+				{#if useAlternateFile}
+					<button
+						class="rounded border border-gray-500 px-4 py-2 text-sm hover:bg-gray-800"
+						onclick={() => {
+							useAlternateFile = false;
+							void loadGraphData();
+						}}
+					>
+						Use main file
+					</button>
+				{/if}
+			</div>
 		</div>
 	{/if}
 	<canvas

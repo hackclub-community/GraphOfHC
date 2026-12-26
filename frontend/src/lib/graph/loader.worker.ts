@@ -1,38 +1,12 @@
 import { COLORS } from '../colors';
+import { parseGraphSource, type SourceNode } from './parser';
 import {
-	DEFAULT_EDGE_COLOR,
 	DEFAULT_NODE_COLOR,
 	type GraphNodeMeta,
 	type PackedGraph,
 	type WorkerRequest,
 	type WorkerResponse
 } from './types';
-
-interface SourceNode {
-	id: string;
-	name?: string;
-	ysws?: string;
-	code_url?: string;
-	demo_url?: string;
-	description?: string;
-	hours?: number | string;
-	color?: string;
-	x: number;
-	y: number;
-	radius?: number;
-}
-
-interface SourceEdge {
-	source: string;
-	target: string;
-	weight?: number;
-	color?: string;
-}
-
-interface SourceData {
-	nodes?: SourceNode[];
-	edges?: SourceEdge[];
-}
 
 let nodeMetas: SourceNode[] = [];
 
@@ -48,26 +22,39 @@ function progress(stage: string, percent?: number) {
 	post({ type: 'progress', stage, percent });
 }
 
-function makePalette() {
-	const palette: string[] = [DEFAULT_NODE_COLOR, DEFAULT_EDGE_COLOR];
-	const ids = new Map<string, number>([
-		[DEFAULT_NODE_COLOR, 0],
-		[DEFAULT_EDGE_COLOR, 1]
-	]);
+async function readResponseText(
+	response: Response,
+	onProgress: (ratio: number) => void
+): Promise<string> {
+	const total = Number(response.headers.get('content-length')) || 0;
+	if (!response.body) return response.text();
 
-	const intern = (color: unknown, fallbackId: number): number => {
-		if (typeof color !== 'string') return fallbackId;
-		const value = color.trim();
-		if (!value) return fallbackId;
-		const existing = ids.get(value);
-		if (existing !== undefined) return existing;
-		const id = palette.length;
-		palette.push(value);
-		ids.set(value, id);
-		return id;
-	};
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	const chunks: string[] = [];
+	let received = 0;
+	let lastReported = -1;
 
-	return { palette, intern };
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (!value) continue;
+		received += value.byteLength;
+		chunks.push(decoder.decode(value, { stream: true }));
+		// Chunked responses intentionally omit content-length. In that case use a
+		// nominal graph size so the UI still shows smooth download progress.
+		const ratio = Math.min(
+			0.95,
+			total > 0 ? received / total : received / (160 * 1024 * 1024)
+		);
+		// Posting once per network chunk floods the main thread with state updates.
+		if (ratio - lastReported >= 0.01 || (ratio === 0.95 && lastReported < 0.95)) {
+			lastReported = ratio;
+			onProgress(ratio);
+		}
+	}
+	chunks.push(decoder.decode());
+	return chunks.join('');
 }
 
 async function loadGraph(url: string) {
@@ -77,54 +64,24 @@ async function loadGraph(url: string) {
 		throw new Error(`Failed to load ${url}: ${response.status} ${response.statusText}`);
 	}
 
-	const data = (await response.json()) as SourceData;
+	progress('Downloading source data');
+	let text = await readResponseText(response, (ratio) => progress('Reading graph data', ratio));
+	progress('Parsing source file');
+	const parsed = parseGraphSource(text);
+	text = '';
 	progress('Packing nodes and colors');
 
-	const { palette, intern } = makePalette();
+	const palette = parsed.palette;
 	const defaultNodeId = 0;
 	const defaultEdgeId = 1;
-
-	const sourceNodes = Array.isArray(data.nodes) ? data.nodes : [];
-	const sourceEdges = Array.isArray(data.edges) ? data.edges : [];
-
-	// Keep valid, uniquely identified nodes. Map their string ids to a dense index.
-	const rawNodes: SourceNode[] = [];
-	const idToRaw = new Map<string, number>();
-	for (const node of sourceNodes) {
-		if (!node || typeof node.id !== 'string') continue;
-		if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
-		if (idToRaw.has(node.id)) continue;
-		idToRaw.set(node.id, rawNodes.length);
-		rawNodes.push(node);
-	}
+	const rawNodes = parsed.rawNodes;
 	const rawCount = rawNodes.length;
-
-	const rawEdgeCount = sourceEdges.length;
-	const tempSource = new Uint32Array(rawEdgeCount);
-	const tempTarget = new Uint32Array(rawEdgeCount);
-	const tempWeight = new Float32Array(rawEdgeCount);
-	const tempColor = new Uint32Array(rawEdgeCount);
-	const rawDegree = new Uint32Array(rawCount);
-
-	let edgeCount = 0;
-	for (const edge of sourceEdges) {
-		if (!edge) continue;
-		const sourceRaw = idToRaw.get(edge.source);
-		const targetRaw = idToRaw.get(edge.target);
-		if (sourceRaw === undefined || targetRaw === undefined || sourceRaw === targetRaw) continue;
-
-		const weight = Number.isFinite(edge.weight)
-			? Math.max(0.0001, Math.min(1, edge.weight as number))
-			: 0.1;
-
-		tempSource[edgeCount] = sourceRaw;
-		tempTarget[edgeCount] = targetRaw;
-		tempWeight[edgeCount] = weight;
-		tempColor[edgeCount] = intern(edge.color, defaultEdgeId);
-		rawDegree[sourceRaw] += 1;
-		rawDegree[targetRaw] += 1;
-		edgeCount += 1;
-	}
+	const rawDegree = parsed.rawDegree;
+	const edgeCount = parsed.edgeCount;
+	const tempSource = parsed.edgeSource;
+	const tempTarget = parsed.edgeTarget;
+	const tempWeight = parsed.edgeWeight;
+	const tempColor = parsed.edgeColorId;
 
 	// Sort nodes from least to most visually important. The renderer draws a
 	// suffix of this array, so detail controls only change the draw range.
@@ -159,11 +116,9 @@ async function loadGraph(url: string) {
 		nodePosRadius[i * 3] = x;
 		nodePosRadius[i * 3 + 1] = y;
 		nodePosRadius[i * 3 + 2] = radius;
-		nodeColorId[i] = intern(node.color, defaultNodeId);
-
-		const yswsColor =
-			typeof node.ysws === 'string' && COLORS[node.ysws] ? COLORS[node.ysws] : DEFAULT_NODE_COLOR;
-		nodeYswsColorId[i] = intern(yswsColor, defaultNodeId);
+		const rawIndex = nodeOrder[i];
+		nodeColorId[i] = parsed.nodeColorId[rawIndex];
+		nodeYswsColorId[i] = parsed.nodeYswsColorId[rawIndex];
 
 		sortedMetas[i] = node;
 		if (x < minX) minX = x;
