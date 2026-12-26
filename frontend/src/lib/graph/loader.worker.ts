@@ -34,24 +34,84 @@ async function readResponseText(
 	const chunks: string[] = [];
 	let received = 0;
 	let lastReported = -1;
+	let gzip = false;
+
+	const report = (ratio: number) => {
+		const value = Math.min(0.95, ratio);
+		// Posting once per network chunk floods the main thread with state updates.
+		if (value - lastReported >= 0.01 || (value === 0.95 && lastReported < 0.95)) {
+			lastReported = value;
+			onProgress(value);
+		}
+	};
+	const reportRawBytes = (bytes: number) => {
+		report(total > 0 ? bytes / total : bytes / (160 * 1024 * 1024));
+	};
+
+	let first: ReadableStreamReadResult<Uint8Array>;
+	for (;;) {
+		first = await reader.read();
+		if (first.done) return '';
+		if (first.value && first.value.byteLength > 0) break;
+	}
+	const firstValue = first.value;
+
+	// A server that sets Content-Encoding: gzip is already decompressed by fetch.
+	// Sniff the bytes so a bare `.json.gz` asset is also handled transparently.
+	gzip = firstValue.byteLength >= 2 && firstValue[0] === 0x1f && firstValue[1] === 0x8b;
+	if (gzip && typeof DecompressionStream === 'undefined') {
+		throw new Error(
+			'This graph is gzip-compressed, but this browser does not support DecompressionStream.'
+		);
+	}
+
+	let bodyReader: ReadableStreamDefaultReader<Uint8Array>;
+	let decompressedBytes = 0;
+
+	if (gzip) {
+		const raw = new ReadableStream<Uint8Array>({
+			start(controller) {
+				received += firstValue.byteLength;
+				if (total > 0) reportRawBytes(received);
+				controller.enqueue(firstValue);
+			},
+			async pull(controller) {
+				const { done, value } = await reader.read();
+				if (done) {
+					controller.close();
+					return;
+				}
+				if (!value || value.byteLength === 0) return;
+				received += value.byteLength;
+				if (total > 0) reportRawBytes(received);
+				controller.enqueue(value);
+			},
+			cancel(reason) {
+				return reader.cancel(reason);
+			}
+		});
+		const decompressor = new DecompressionStream('gzip') as unknown as ReadableWritablePair<
+			Uint8Array,
+			Uint8Array
+		>;
+		bodyReader = raw.pipeThrough(decompressor).getReader();
+	} else {
+		received += firstValue.byteLength;
+		reportRawBytes(received);
+		chunks.push(decoder.decode(firstValue, { stream: true }));
+		bodyReader = reader;
+	}
 
 	for (;;) {
-		const { done, value } = await reader.read();
+		const { done, value } = await bodyReader.read();
 		if (done) break;
-		if (!value) continue;
-		received += value.byteLength;
-		chunks.push(decoder.decode(value, { stream: true }));
-		// Chunked responses intentionally omit content-length. In that case use a
-		// nominal graph size so the UI still shows smooth download progress.
-		const ratio = Math.min(
-			0.95,
-			total > 0 ? received / total : received / (160 * 1024 * 1024)
-		);
-		// Posting once per network chunk floods the main thread with state updates.
-		if (ratio - lastReported >= 0.01 || (ratio === 0.95 && lastReported < 0.95)) {
-			lastReported = ratio;
-			onProgress(ratio);
+		if (!value || value.byteLength === 0) continue;
+		if (gzip) {
+			decompressedBytes += value.byteLength;
+			// With no content-length, estimate progress from decompressed output.
+			if (total === 0) report(decompressedBytes / (160 * 1024 * 1024));
 		}
+		chunks.push(decoder.decode(value, { stream: true }));
 	}
 	chunks.push(decoder.decode());
 	return chunks.join('');
