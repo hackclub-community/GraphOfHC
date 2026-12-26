@@ -1,4 +1,4 @@
-export const COLORS: Map<string, string> = JSON.parse(`{
+export const COLORS: Record<string, string> = JSON.parse(`{
     "Highway": "#000040",
     "Blueprint": "#0000b2",
     "Boba Drops": "#909000",
