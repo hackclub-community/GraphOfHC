@@ -207,6 +207,7 @@ export function assignHierarchyColors(
 
   const rootChildren = sortedChildren[rootCommunityId] ?? [];
   const palette = generateTopLevelPalette(rootChildren.length, config);
+  const usedHexGlobal = new Set<string>();
 
   if (rootChildren.length === 0) {
     const base = palette[0] ?? {
@@ -218,20 +219,21 @@ export function assignHierarchyColors(
     oklchByCommunity[rootCommunityId] = base;
     colorByCommunity[rootCommunityId] = hex;
     familyHueByCommunity[rootCommunityId] = base.h;
+    usedHexGlobal.add(hex);
   } else {
     const rootNeutral = hexToOklch(config.edges.interCommunity);
     oklchByCommunity[rootCommunityId] = rootNeutral;
     colorByCommunity[rootCommunityId] = config.edges.interCommunity.toUpperCase();
     familyHueByCommunity[rootCommunityId] = rootNeutral.h;
+    usedHexGlobal.add(colorByCommunity[rootCommunityId]);
 
-    const usedTopLevel = new Set<string>();
     for (let i = 0; i < rootChildren.length; i++) {
       const communityId = rootChildren[i];
       let base = palette[i];
       let hex = oklchToHex(base);
-      // Extremely defensive: ensure top-level siblings never collapse to one hex.
+      // Extremely defensive: ensure top-level colors stay globally distinct.
       let attempt = 0;
-      while (usedTopLevel.has(hex) && attempt < 12) {
+      while (usedHexGlobal.has(hex) && attempt < 24) {
         attempt++;
         const shift = attempt % 2 === 0 ? 0.02 : -0.02;
         base = {
@@ -244,10 +246,10 @@ export function assignHierarchyColors(
         };
         hex = oklchToHex(base);
       }
-      if (usedTopLevel.has(hex)) {
+      if (usedHexGlobal.has(hex)) {
         throw new Error(`Unable to assign distinct top-level color to community ${communityId}.`);
       }
-      usedTopLevel.add(hex);
+      usedHexGlobal.add(hex);
       oklchByCommunity[communityId] = base;
       colorByCommunity[communityId] = hex;
       familyHueByCommunity[communityId] = base.h;
@@ -272,7 +274,6 @@ export function assignHierarchyColors(
     }
     const parentHex = colorByCommunity[communityId];
     const familyHue = familyHueByCommunity[communityId];
-    const usedSiblingHex = new Set<string>([parentHex]);
 
     for (let rank = 0; rank < childList.length; rank++) {
       const childId = childList[rank];
@@ -301,11 +302,11 @@ export function assignHierarchyColors(
         initial,
         parentHex,
         familyHue,
-        usedSiblingHex,
+        usedHexGlobal,
         config
       );
       const hex = oklchToHex(chosen);
-      usedSiblingHex.add(hex);
+      usedHexGlobal.add(hex);
 
       oklchByCommunity[childId] = chosen;
       colorByCommunity[childId] = hex;

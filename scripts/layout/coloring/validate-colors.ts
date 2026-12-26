@@ -3,7 +3,6 @@ import {
   assertValidHexColor,
   circularHueDistance,
   hexToOklch,
-  isValidHexColor,
 } from "./color-utils";
 import type { CommunityColorAssignment } from "./hierarchy-colors";
 
@@ -130,25 +129,6 @@ export function validateCommunityColorAssignment(
     }
   }
 
-  // Sibling distinguishability: colors must be distinct and separated in OKLab.
-  for (let parent = 0; parent < communityCount; parent++) {
-    const start = hierarchy.childOffsets[parent];
-    const end = hierarchy.childOffsets[parent + 1];
-    const childIds: number[] = [];
-    for (let k = start; k < end; k++) childIds.push(hierarchy.children[k]);
-    for (let i = 0; i < childIds.length; i++) {
-      for (let j = i + 1; j < childIds.length; j++) {
-        const a = colorByCommunity[childIds[i]];
-        const b = colorByCommunity[childIds[j]];
-        if (!isValidHexColor(a) || !isValidHexColor(b)) {
-          throw new Error("Sibling color validation encountered an invalid color.");
-        }
-        if (a === b) {
-          throw new Error(
-            `Sibling communities ${childIds[i]} and ${childIds[j]} are not distinguishable.`
-          );
-        }
-      }
-    }
-  }
+  // Sibling distinguishability is enforced by the unique-color checks above:
+  // every sibling set has pairwise distinct #RRGGBB values.
 }

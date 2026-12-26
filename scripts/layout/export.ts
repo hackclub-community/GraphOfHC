@@ -1,7 +1,16 @@
 import * as fs from "fs";
 import * as path from "path";
+import { DEFAULT_COLOR_CONFIG } from "./config";
+import { isValidHexColor } from "./coloring/color-utils";
+import { createEdgeColorResolver } from "./coloring/edge-colors";
+import { assignHierarchyColors } from "./coloring/hierarchy-colors";
+import { resolveNodeColors } from "./coloring/node-colors";
+import { validateColorConfig } from "./coloring/validate-colors";
+import { buildHierarchyFromPartition } from "./hierarchy";
 import { computeProjectRadius, DEFAULT_PROJECT_RADIUS_SCALE } from "./projectRadius";
 import type {
+  ColorConfig,
+  CommunityHierarchy,
   CSRView,
   RenderEdge,
   RenderNode,
@@ -16,8 +25,11 @@ export interface BuildRenderPayloadInput {
   x: Float64Array;
   y: Float64Array;
   radius: Float64Array;
-  /** Community id per node index (e.g. hierarchy.leafCommunityOfNode). */
+  /** Recursive Leiden hierarchy used for hierarchical coloring. */
+  hierarchy?: CommunityHierarchy;
+  /** Optional leaf community id per node (used if hierarchy is omitted). */
   communityOf?: ArrayLike<number>;
+  colorConfig?: ColorConfig;
   nodeRadiusScale?: number;
   undirected: boolean;
   deduplicateUndirectedEdges: boolean;
@@ -40,6 +52,46 @@ export function buildRenderPayload(input: BuildRenderPayloadInput): RenderPayloa
   if (input.csr.offsets.length - 1 !== nodeCount) {
     throw new Error("CSR node count does not match node id count.");
   }
+
+  const colorConfig = input.colorConfig ?? DEFAULT_COLOR_CONFIG;
+  validateColorConfig(colorConfig);
+  const hierarchy: CommunityHierarchy =
+    input.hierarchy ??
+    buildHierarchyFromPartition(
+      nodeCount,
+      input.communityOf ?? new Uint32Array(nodeCount)
+    );
+  if (hierarchy.nodeCount !== nodeCount) {
+    throw new Error(
+      `Hierarchy node count ${hierarchy.nodeCount} does not match node id count ${nodeCount}.`
+    );
+  }
+  if (input.communityOf !== undefined) {
+    for (let i = 0; i < nodeCount; i++) {
+      if (input.communityOf[i] !== hierarchy.leafCommunityOfNode[i]) {
+        throw new Error(
+          `communityOf[${i}] (${input.communityOf[i]}) does not match hierarchy leaf community (${hierarchy.leafCommunityOfNode[i]}).`
+        );
+      }
+    }
+  }
+
+  // Compute community colors once, then resolve per-node and per-edge colors.
+  const colorAssignment = assignHierarchyColors(
+    hierarchy,
+    input.nodeIndexToId,
+    colorConfig
+  );
+  const nodeColors = resolveNodeColors(
+    hierarchy,
+    colorAssignment.colorByCommunity
+  );
+  const edgeColorFor = createEdgeColorResolver(
+    hierarchy,
+    colorAssignment,
+    colorConfig
+  );
+  const nodeCommunityOf = hierarchy.leafCommunityOfNode;
 
   const nodes: RenderNode[] = new Array(nodeCount);
   const nodeX = new Float64Array(nodeCount);
@@ -74,10 +126,13 @@ export function buildRenderPayload(input: BuildRenderPayloadInput): RenderPayloa
     if (yi < minY) minY = yi;
     if (yi > maxY) maxY = yi;
 
-    const communityId =
-      input.communityOf !== undefined ? input.communityOf[i] : 0;
+    const communityId = nodeCommunityOf[i];
     if (!Number.isInteger(communityId) || communityId < 0) {
       throw new Error(`Invalid community id for node "${id}": ${communityId}.`);
+    }
+    const color = nodeColors[i];
+    if (!isValidHexColor(color)) {
+      throw new Error(`Invalid color for node "${id}": ${String(color)}.`);
     }
 
     nodes[i] = {
@@ -95,6 +150,7 @@ export function buildRenderPayload(input: BuildRenderPayloadInput): RenderPayloa
         nodeRadiusScale
       ),
       communityId,
+      color,
     };
   }
 
@@ -119,12 +175,17 @@ export function buildRenderPayload(input: BuildRenderPayloadInput): RenderPayloa
 
       const sourceId = input.nodeIndexToId[u];
       const targetId = input.nodeIndexToId[v];
+      const color = edgeColorFor(u, v);
+      if (!isValidHexColor(color)) {
+        throw new Error(`Invalid color for edge "${sourceId}" -> "${targetId}".`);
+      }
       edges.push({
         source: sourceId,
         target: targetId,
         weight,
         startxy: [nodeX[u], nodeY[u]],
         endxy: [nodeX[v], nodeY[v]],
+        color,
       });
     }
   }
@@ -198,6 +259,9 @@ export function validateRenderPayload(payload: RenderPayload): void {
     if (!Number.isInteger(node.communityId) || node.communityId < 0) {
       throw new Error(`Node "${node.id}" has an invalid communityId.`);
     }
+    if (!isValidHexColor(node.color)) {
+      throw new Error(`Node "${node.id}" has an invalid color.`);
+    }
     for (const field of [
       "ysws",
       "code_url",
@@ -245,6 +309,9 @@ export function validateRenderPayload(payload: RenderPayload): void {
     }
     if (!Number.isFinite(edge.weight)) {
       throw new Error(`Edge ${i} has a non-finite weight.`);
+    }
+    if (!isValidHexColor(edge.color)) {
+      throw new Error(`Edge ${i} has an invalid color.`);
     }
     if (
       !Array.isArray(edge.startxy) ||

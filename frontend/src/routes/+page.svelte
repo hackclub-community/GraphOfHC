@@ -1,127 +1,26 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount } from 'svelte';
 	import NodeOverlay from '$lib/NodeOverlay.svelte';
 	import { Slider } from '$lib/components/ui/slider/index.js';
+	import { GraphRenderer } from '$lib/graph/renderer';
+	import { startGraphLoad } from '$lib/graph/loader';
+	import { normalizeCssColor, resolvePalette } from '$lib/graph/colors';
+	import { pickNode } from '$lib/graph/picking';
+	import {
+		DEFAULT_NODE_COLOR,
+		type Camera,
+		type GraphLoadHandle,
+		type HoveredNode,
+		type LoadedGraph,
+		type PackedGraph,
+		type RenderStats
+	} from '$lib/graph/types';
+
 	let loading = $state(true);
-	import { COLORS } from '$lib/colors';
-	let colorlist = [
-		'#f94144',
-		'#fa2bbc',
-		'#c0db11',
-		'#f9844a',
-		'#f9c74f',
-		'#90be6d',
-		'#43aa8b',
-		'#4d908e',
-		'#8E44AD',
-		'#277da1',
-		'#af0020',
-		'#f2efe0',
-		'#7fefbd',
-		'#cba135',
-		'#f78fb3',
-		'#e056fd',
-		'#686de0',
-		'#ff6b81',
-		'#ff9ff3',
-		'#f368e0',
-		'#FF5733',
-		'#33FF57',
-		'#3357FF',
-		'#F033FF',
-		'#33FFF0',
-		'#FF3333',
-		'#33FF85',
-		'#577590',
-		'#5733FF',
-		'#FFC300',
-		'#C70039',
-		'#900C3F',
-		'#581845',
-		'#2C3E50',
-		'#2C3E50',
-		'#85929E',
-		'#1ABC9C',
-		'#16A085',
-		'#2ECC71',
-		'#27AE60',
-		'#9B59B6',
-		'#3498DB',
-		'#2980B9',
-		'#D35400',
-		'#34495E',
-		'#F1C40F',
-		'#E67E22',
-		'#0E6251',
-		'#E74C3C',
-		'#C0392B',
-		'#7F8C8D',
-		'#ECF0F1',
-		'#FFFFFF',
-		'#00ff23',
-		'#BDC3C7',
-		'#95A5A6',
-		'#6E2C00',
-		'#F39C12',
-		'#7D6608',
-		'#117864',
-		'#D4AC0D',
-		'#1A5276',
-		'#154360',
-		'#512E5F',
-		'#4A235A',
-		'#7B241C',
-		'#78281F',
-		'#4D5656',
-		'#626567',
-		'#273746'
-	];
-	interface RenderNode {
-		id: string;
-		ysws: string;
-		code_url: string;
-		description: string;
-		demo_url: string;
-		hours: number | string;
-		name: string;
-		x: number;
-		y: number;
-		radius: number;
-	}
+	let loadStage = $state('Opening source file');
+	let loadError = $state<string | null>(null);
 
-	interface RenderEdge {
-		source: string;
-		target: string;
-		weight: number;
-		startxy: number[];
-		endxy: number[];
-	}
-
-	interface RenderData {
-		nodes: RenderNode[];
-		edges: RenderEdge[];
-	}
-
-	type Node = RenderNode;
-
-	let canvas: HTMLCanvasElement | null = null;
-	let ctx: CanvasRenderingContext2D | null = null;
-
-	let width = 0;
-	let height = 0;
-
-	let scale = 10;
-	let minScale = 0.5;
-	const maxScale = 12;
-
-	let offsetX = 0; // world translation
-	let offsetY = 0;
-
-	let isPanning = false;
-	let lastPanX = 0;
-	let lastPanY = 0;
-
-	//Customization options
+	// Customization options
 	let lightMode = $state(false);
 	let useYswsColor = $state(false);
 	let edgeWeight = $state(0.3);
@@ -129,422 +28,354 @@
 	let disableLod = $state(false);
 	let useAlternateFile = $state(false);
 
-	import { writable, get } from 'svelte/store';
-	const hoveredNode = writable<Node | null>(null);
-	const hoverScreenX = writable(0);
-	const hoverScreenY = writable(0);
+	let hoveredNode = $state<HoveredNode | null>(null);
+	let closed = $state(true);
 
-	const LOD_EDGE_MAP = [
-		{ scale: 1.0, edges: 5, hoursThreshold: 60 },
-		{ scale: 1.2, edges: 20, hoursThreshold: 40 },
-		{ scale: 1.4, edges: 50, hoursThreshold: 20 },
-		{ scale: 1.7, edges: 50, hoursThreshold: 8 },
-		
-		{ scale: 2.0, edges: 100, hoursThreshold: 0 },
+	let canvas: HTMLCanvasElement | null = null;
 
-		{ scale: Infinity, edges: 10000, hoursThreshold: 0 }
-	];
+	let renderer: GraphRenderer | null = null;
+	let activeGraph: PackedGraph | null = null;
+	let activeLoader: LoadedGraph | null = null;
+	let activeCancel: (() => void) | null = null;
+	let generation = 0;
 
-	const getLod = (s: number) => {
-		if (disableLod) {
-			return { scale: Infinity, edges: 100, hoursThreshold: 0 };
-		}
-		for (const entry of LOD_EDGE_MAP) {
-			if (s <= entry.scale) return entry;
-		}
-		return LOD_EDGE_MAP[LOD_EDGE_MAP.length - 1];
+	let camera: Camera = {
+		width: 0,
+		height: 0,
+		scale: 1,
+		offsetX: 0,
+		offsetY: 0,
+		fitScale: 1
 	};
-
-	const clamp = (value: number, min: number, max: number): number => {
-		return Math.min(max, Math.max(min, value));
-	};
-
-	let RENDER_GRAPH_URL = $derived(useAlternateFile? "/render-graph-alternate.json":"/render-graph.json");
-
-	let nodes: Node[] = [];
-	let edges: RenderEdge[] = [];
-	let nodeById = new Map<string, Node>();
-	let adjacency = new Map<string, Array<{ id: string; weight: number }>>();
-	let worldBounds: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
-	let hasFitToScreen = false;
-	let lock = false;
-	const computeWorldBounds = (items: Node[]) => {
-		if (items.length === 0) return null;
-		let minX = Number.POSITIVE_INFINITY;
-		let maxX = Number.NEGATIVE_INFINITY;
-		let minY = Number.POSITIVE_INFINITY;
-		let maxY = Number.NEGATIVE_INFINITY;
-		for (const n of items) {
-			const r = Math.max(1, n.radius) * 20;
-			minX = Math.min(minX, n.x - r);
-			maxX = Math.max(maxX, n.x + r);
-			minY = Math.min(minY, n.y - r);
-			maxY = Math.max(maxY, n.y + r);
-		}
-		return { minX, maxX, minY, maxY };
-	};
-
-	const rebuildIndexes = () => {
-		nodeById = new Map(nodes.map((n) => [n.id, n]));
-		const nextAdj = new Map<string, Array<{ id: string; weight: number }>>();
-		for (const n of nodes) nextAdj.set(n.id, []);
-		for (const e of edges) {
-			if (!nextAdj.has(e.source) || !nextAdj.has(e.target)) continue;
-			nextAdj.get(e.source)!.push({ id: e.target, weight: e.weight });
-			nextAdj.get(e.target)!.push({ id: e.source, weight: e.weight });
-		}
-		for (const arr of nextAdj.values()) {
-			arr.sort((a, b) => b.weight - a.weight);
-		}
-		adjacency = nextAdj;
-	};
-
-	const loadRenderData = async () => {
-		const res = await fetch(RENDER_GRAPH_URL);
-		if (!res.ok) {
-			throw new Error(`Failed to load ${RENDER_GRAPH_URL}: ${res.status} ${res.statusText}`);
-		}
-		const renderData = (await res.json()) as RenderData;
-		nodes = renderData.nodes;
-		edges = renderData.edges;
-		rebuildIndexes();
-		worldBounds = computeWorldBounds(nodes);
-	};
-
-	const worldToScreen = (wx: number, wy: number) => {
-		return [(wx + offsetX) * scale, (wy + offsetY) * scale];
-	};
-
-	const screenToWorld = (sx: number, sy: number) => {
-		return [sx / scale - offsetX, sy / scale - offsetY];
-	};
-
-	const getNumericHours = (node: Node): number => {
-		if (node.hours === 'null' || (typeof node.hours === 'string' && node.hours.includes('null'))) {
-			return 1;
-		}
-		return typeof node.hours === 'number' ? node.hours : 1;
-	};
-
-	const findVisibleNodeAtScreen = (mx: number, my: number): Node | null => {
-		const lod = getLod(scale);
-		for (const n of nodes) {
-			const hours = getNumericHours(n);
-			if (hours < lod.hoursThreshold || !hours) continue;
-			const [sx, sy] = worldToScreen(n.x, n.y);
-			const drawRadius = Math.max(1, n.radius) * scale * nodeSize;
-			if (
-				sx + drawRadius < 0 ||
-				sx - drawRadius > width ||
-				sy + drawRadius < 0 ||
-				sy - drawRadius > height
-			) {
-				continue;
-			}
-			const dxs = mx - sx;
-			const dys = my - sy;
-			const distScreen = Math.sqrt(dxs * dxs + dys * dys);
-			const pickRadius = Math.max(6, Math.max(1, n.radius) * nodeSize * scale);
-			if (distScreen <= pickRadius) return n;
-		}
-		return null;
-	};
-
-	const nodeClicks = (node: Node) => {
-		console.log('Node clicked:', node);
-		lock = !lock;
-	};
-
-	const draw = () => {
-		if (!ctx || !canvas) return;
-		const dpr = window.devicePixelRatio || 1;
-		ctx.save();
-		ctx.scale(dpr, dpr);
-		// background
-		ctx.fillStyle = lightMode ? '#ffffff' : '#000000';
-		ctx.fillRect(0, 0, width, height);
-
-		// determine LOD
-		const lod = getLod(scale);
-
-		// draw edges first (limited per-node by LOD)
-		ctx.lineWidth = Math.max(0.5, 1 * Math.min(1, scale));
-
-		const visibleNodes = new Set<string>();
-		const screenPosByNode = new Map<string, [number, number]>();
-		for (const n of nodes) {
-			const hours = getNumericHours(n);
-			if (hours < lod.hoursThreshold || !hours) continue;
-			const [sx, sy] = worldToScreen(n.x, n.y);
-			const drawRadius = Math.max(0.2, n.radius) * scale * nodeSize;
-			if (
-				sx + drawRadius < 0 ||
-				sx - drawRadius > width ||
-				sy + drawRadius < 0 ||
-				sy - drawRadius > height
-			) {
-				continue;
-			}
-			visibleNodes.add(n.id);
-			screenPosByNode.set(n.id, [sx, sy]);
-		}
-
-		const drawnPairs = new Set<string>();
-
-		for (const n of nodes) {
-			if (!visibleNodes.has(n.id)) continue;
-			const adj = adjacency.get(n.id) ?? [];
-			const take = Math.min(lod.edges, adj.length);
-			const sourcePos = screenPosByNode.get(n.id);
-			if (!sourcePos) continue;
-			const [sx, sy] = sourcePos;
-			for (let i = 0; i < take; i++) {
-				const neighbor = adj[i];
-				if (!visibleNodes.has(neighbor.id)) continue;
-
-				const pairKey = n.id < neighbor.id ? `${n.id}:${neighbor.id}` : `${neighbor.id}:${n.id}`;
-				if (drawnPairs.has(pairKey)) continue;
-				drawnPairs.add(pairKey);
-
-				const targetPos = screenPosByNode.get(neighbor.id);
-				const adjacencyWeight = neighbor.weight;
-				if (!targetPos) continue;
-				const [tx, ty] = targetPos;
-				ctx.strokeStyle = lightMode
-					? `rgba(0,0,0,${adjacencyWeight * edgeWeight})`
-					: `rgba(255,255,255,${adjacencyWeight * edgeWeight})`;
-
-				ctx.beginPath();
-				ctx.moveTo(sx, sy);
-				ctx.lineTo(tx, ty);
-				ctx.stroke();
-			}
-		}
-
-		// draw nodes
-		for (const n of nodes) {
-			if (!visibleNodes.has(n.id)) continue;
-			const pos = screenPosByNode.get(n.id);
-			if (!pos) continue;
-			const [sx, sy] = pos;
-			const r = Math.max(0.2, n.radius) * scale * nodeSize;
-			ctx.beginPath();
-			//@ts-expect-error
-			ctx.fillStyle = useYswsColor
-				? COLORS[n.ysws] || '#6b7280'
-				: colorlist[(n.radius * 200) % colorlist.length];
-			ctx.arc(sx, sy, r, 0, Math.PI * 2);
-			ctx.fill();
-		}
-
-		// hovered node highlight and bring its edges
-		const hovered = get(hoveredNode);
-		if (hovered) {
-			const [hsx, hsy] = worldToScreen(hovered.x, hovered.y);
-			ctx.beginPath();
-			ctx.fillStyle = lightMode ? 'rgba(0,0,0,0.98)' : 'rgba(255,240,200,0.98)';
-			ctx.arc(hsx, hsy, Math.max(6, hovered.radius * scale * 10 * 1.6), 0, Math.PI * 2);
-			ctx.fill();
-
-			// draw all incident edges for hovered node (and render neighbor nodes even if normally culled)
-			ctx.strokeStyle = lightMode ? 'rgba(0,0,0,0.95)' : 'rgba(255,200,120,0.95)';
-			ctx.lineWidth = Math.max(1, 1.5 * Math.min(2, scale));
-			const neighbors = adjacency.get(hovered.id) ?? [];
-			for (const nei of neighbors) {
-				const t = nodeById.get(nei.id);
-				if (!t) continue;
-				const [tx, ty] = worldToScreen(t.x, t.y);
-				ctx.beginPath();
-				ctx.moveTo(hsx, hsy);
-				ctx.lineTo(tx, ty);
-				ctx.stroke();
-			}
-
-			// render neighbor nodes as highlighted small circles (visible even when LOD would hide them)
-			for (const nei of neighbors) {
-				const t = nodeById.get(nei.id);
-				if (!t) continue;
-				const [tx, ty] = worldToScreen(t.x, t.y);
-				// cull if off-screen
-				if (tx < -40 || tx > width + 40 || ty < -40 || ty > height + 40) continue;
-				const nr = Math.max(2, Math.max(1, t.radius) * 10 * scale * 0.6);
-				ctx.beginPath();
-				ctx.fillStyle = 'rgba(180,220,255,0.95)';
-				ctx.arc(tx, ty, nr, 0, Math.PI * 2);
-				ctx.fill();
-				ctx.lineWidth = 1;
-				ctx.strokeStyle = 'rgba(120,160,200,0.9)';
-				ctx.stroke();
-			}
-		}
-
-		ctx.restore();
-	};
+	let minScale = 0.5;
+	let maxScale = 12;
+	let hasFit = false;
 
 	let raf = 0;
-	const scheduleDraw = () => {
-		if (raf) cancelAnimationFrame(raf);
-		raf = requestAnimationFrame(() => draw());
-	};
-	let mobileDevice = $state(false);
-	onMount(async () => {
+	let isPanning = false;
+	let pointerMoved = false;
+	let pointerDownX = 0;
+	let pointerDownY = 0;
+	let lastPanX = 0;
+	let lastPanY = 0;
+	let lock = false;
+
+	let hoveredIndex = -1;
+	let hoverToken = 0;
+
+	const clamp = (value: number, min: number, max: number): number =>
+		Math.min(max, Math.max(min, value));
+
+	function applySettings() {
+		renderer?.setSettings({
+			lightMode,
+			useYswsColor,
+			nodeSize,
+			edgeWeight,
+			disableLod
+		});
+	}
+
+	function draw() {
+		raf = 0;
+		if (!renderer || !activeGraph) return;
+		renderer.render(camera);
+	}
+
+	function scheduleDraw() {
+		if (!renderer || !activeGraph || raf) return;
+		raf = requestAnimationFrame(draw);
+	}
+
+	function fitToScreen() {
+		if (!activeGraph) return;
+		const { minX, maxX, minY, maxY } = activeGraph.bounds;
+		const spanX = Math.max(1, maxX - minX);
+		const spanY = Math.max(1, maxY - minY);
+		const fitScale = Math.min(
+			(camera.width * 0.94) / spanX,
+			(camera.height * 0.94) / spanY
+		);
+		if (!Number.isFinite(fitScale) || fitScale <= 0) return;
+
+		camera.fitScale = fitScale;
+		camera.scale = fitScale;
+		camera.offsetX = camera.width / (2 * fitScale) - (minX + maxX) / 2;
+		camera.offsetY = camera.height / (2 * fitScale) - (minY + maxY) / 2;
+		minScale = fitScale;
+		maxScale = Math.max(12, fitScale * 24);
+		hasFit = true;
+	}
+
+	function resize() {
+		camera.width = Math.max(1, window.innerWidth);
+		camera.height = Math.max(1, window.innerHeight);
+		if (canvas) {
+			const dpr = Math.min(window.devicePixelRatio || 1, 2);
+			const pixelWidth = Math.floor(camera.width * dpr);
+			const pixelHeight = Math.floor(camera.height * dpr);
+			if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+				canvas.width = pixelWidth;
+				canvas.height = pixelHeight;
+				canvas.style.width = `${camera.width}px`;
+				canvas.style.height = `${camera.height}px`;
+			}
+		}
+		if (!hasFit) fitToScreen();
+		scheduleDraw();
+	}
+
+	async function setHoverIndex(index: number) {
+		if (index === hoveredIndex) return;
+		hoveredIndex = index;
+		const token = ++hoverToken;
+
+		if (index < 0) {
+			hoveredNode = null;
+			renderer?.setHover(-1, []);
+			scheduleDraw();
+			return;
+		}
+
+		const graph = activeGraph;
+		const loader = activeLoader;
+		if (!graph || !loader || index >= graph.nodeCount) return;
+
+		const neighbors: number[] = [];
+		const start = graph.adjStart[index];
+		const end = Math.min(graph.adjStart[index + 1], start + 64);
+		for (let p = start; p < end; p += 1) neighbors.push(graph.adjNeighbors[p]);
+		renderer?.setHover(index, neighbors);
+		scheduleDraw();
+
+		let meta;
 		try {
-			await loadRenderData();
-		} catch (err) {
-			console.error('Unable to load render graph data.', err);
+			meta = await loader.getNodeMeta(index);
+		} catch {
+			return;
 		}
-		height = window.innerHeight;
-		width = window.innerWidth;
-		if (height > width) {
-			console.log('Mobile Device Detected: Adjusting node sizes for better visibility');
-			mobileDevice = true;
+		if (token !== hoverToken || hoveredIndex !== index || activeGraph !== graph) return;
+
+		const node = meta ?? { id: '' };
+		const displayColor = normalizeCssColor(
+			useYswsColor ? node.yswsColor : node.color,
+			DEFAULT_NODE_COLOR
+		);
+		hoveredNode = { ...node, index, displayColor };
+	}
+
+	function clearHover() {
+		void setHoverIndex(-1);
+	}
+
+	function getPickIndex(mx: number, my: number): number {
+		if (!activeGraph || !renderer || loading) return -1;
+		const stats: RenderStats = renderer.getStats();
+		return pickNode(activeGraph, camera, mx, my, nodeSize, stats.nodeBudgetStart);
+	}
+
+	function updateHoverAt(mx: number, my: number) {
+		if (lock) return;
+		const index = getPickIndex(mx, my);
+		if (index !== hoveredIndex) void setHoverIndex(index);
+	}
+
+	function handleNodeClick(index: number) {
+		void setHoverIndex(index);
+		lock = !lock;
+	}
+
+	async function loadGraphData() {
+		const currentGeneration = ++generation;
+		clearHover();
+		lock = false;
+
+		activeCancel?.();
+		activeCancel = null;
+		activeLoader?.destroy();
+		activeLoader = null;
+
+		loading = true;
+		loadError = null;
+		loadStage = 'Opening source file';
+
+		const url = useAlternateFile ? '/render-graph-alternate.json' : '/render-graph.json';
+		const handle: GraphLoadHandle = startGraphLoad(url, currentGeneration, (progress) => {
+			if (currentGeneration !== generation) return;
+			loadStage = progress.stage;
+		});
+		activeCancel = handle.cancel;
+
+		try {
+			const loaded = await handle.promise;
+			if (currentGeneration !== generation) {
+				loaded.destroy();
+				return;
+			}
+			activeCancel = null;
+			activeLoader = loaded;
+			activeGraph = loaded.graph;
+			hasFit = false;
+
+			const palette = resolvePalette(loaded.graph.palette);
+			renderer?.setGraph(loaded.graph, palette);
+			applySettings();
+			fitToScreen();
+			loading = false;
+			scheduleDraw();
+		} catch (error) {
+			if (currentGeneration !== generation) return;
+			activeCancel = null;
+			if (error instanceof DOMException && error.name === 'AbortError') return;
+			loading = false;
+			loadError = error instanceof Error ? error.message : String(error);
 		}
+	}
+
+	function onAlternateChange(event: Event) {
+		useAlternateFile = (event.currentTarget as HTMLInputElement).checked;
+		void loadGraphData();
+	}
+
+	$effect(() => {
+		// Track every rendering option.
+		lightMode;
+		useYswsColor;
+		edgeWeight;
+		nodeSize;
+		disableLod;
+
+		applySettings();
+
+		if (hoveredNode) {
+			const candidate = useYswsColor ? hoveredNode.yswsColor : hoveredNode.color;
+			const displayColor = normalizeCssColor(candidate, DEFAULT_NODE_COLOR);
+			if (displayColor !== hoveredNode.displayColor) {
+				hoveredNode = { ...hoveredNode, displayColor };
+			}
+		}
+		scheduleDraw();
+	});
+
+	onMount(() => {
 		if (!canvas) return;
 		const canvasEl = canvas;
-		ctx = canvasEl.getContext('2d');
-		const fitToScreen = () => {
-			if (!worldBounds) return;
-			const boundsWidth = Math.max(1, worldBounds.maxX - worldBounds.minX);
-			const boundsHeight = Math.max(1, worldBounds.maxY - worldBounds.minY);
-			const fitScale = Math.min(width / boundsWidth, height / boundsHeight);
-			minScale = fitScale;
 
-			scale = minScale;
-			const extraX = width / scale - boundsWidth;
-			const extraY = height / scale - boundsHeight;
-			offsetX = -worldBounds.minX + extraX / 2;
-			offsetY = -worldBounds.minY + extraY / 2;
-			hasFitToScreen = true;
-		};
+		try {
+			renderer = new GraphRenderer(canvasEl);
+		} catch (error) {
+			loading = false;
+			loadError = error instanceof Error ? error.message : 'Unable to initialize WebGL2.';
+			return;
+		}
 
-		const resize = () => {
-			const dpr = window.devicePixelRatio || 1;
-			width = Math.floor(window.innerWidth);
-			height = Math.floor(window.innerHeight);
-			canvasEl.width = Math.floor(width * dpr);
-			canvasEl.height = Math.floor(height * dpr);
-			canvasEl.style.width = width + 'px';
-			canvasEl.style.height = height + 'px';
-			fitToScreen();
-			scheduleDraw();
-		};
-
+		applySettings();
 		resize();
-		window.addEventListener('resize', resize);
+		void loadGraphData();
 
-		const onWheel = (e: WheelEvent) => {
-			e.preventDefault();
+		const onWheel = (event: WheelEvent) => {
+			event.preventDefault();
+			if (!activeGraph) return;
 			const zoomIntensity = 0.0018;
-			const delta = -e.deltaY;
+			const delta = -event.deltaY;
 			const rect = canvasEl.getBoundingClientRect();
-			const mx = e.clientX - rect.left;
-			const my = e.clientY - rect.top;
-			const [wx, wy] = screenToWorld(mx, my);
+			const mx = event.clientX - rect.left;
+			const my = event.clientY - rect.top;
+			const worldX = mx / camera.scale - camera.offsetX;
+			const worldY = my / camera.scale - camera.offsetY;
 
-			const newScale = clamp(scale * Math.exp(delta * zoomIntensity), minScale, maxScale);
-			// keep point under mouse stable: compute new offset so world point stays under mouse
-			offsetX = mx / newScale - wx;
-			offsetY = my / newScale - wy;
-			scale = newScale;
+			const nextScale = clamp(
+				camera.scale * Math.exp(delta * zoomIntensity),
+				minScale,
+				maxScale
+			);
+			if (nextScale === camera.scale) return;
+
+			camera.offsetX = mx / nextScale - worldX;
+			camera.offsetY = my / nextScale - worldY;
+			camera.scale = nextScale;
 			scheduleDraw();
 		};
 
-		let pointerMoved = false;
-		let pointerDownX = 0;
-		let pointerDownY = 0;
-
-		const onPointerDown = (e: PointerEvent) => {
+		const onPointerDown = (event: PointerEvent) => {
+			if (event.pointerType === 'mouse' && event.button !== 0) return;
 			isPanning = true;
 			pointerMoved = false;
-			pointerDownX = e.clientX;
-			pointerDownY = e.clientY;
-			lastPanX = e.clientX;
-			lastPanY = e.clientY;
-			canvasEl.setPointerCapture(e.pointerId);
+			pointerDownX = event.clientX;
+			pointerDownY = event.clientY;
+			lastPanX = event.clientX;
+			lastPanY = event.clientY;
+			try {
+				canvasEl.setPointerCapture(event.pointerId);
+			} catch {}
 		};
 
-		const onPointerMove = (e: PointerEvent) => {
+		const onPointerMove = (event: PointerEvent) => {
 			if (isPanning) {
-				const dx = (e.clientX - lastPanX) / scale;
-				const dy = (e.clientY - lastPanY) / scale;
-				offsetX += dx;
-				offsetY += dy;
-				lastPanX = e.clientX;
-				lastPanY = e.clientY;
-				if (Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) > 4) {
+				const dx = (event.clientX - lastPanX) / camera.scale;
+				const dy = (event.clientY - lastPanY) / camera.scale;
+				camera.offsetX += dx;
+				camera.offsetY += dy;
+				lastPanX = event.clientX;
+				lastPanY = event.clientY;
+				if (Math.hypot(event.clientX - pointerDownX, event.clientY - pointerDownY) > 3) {
 					pointerMoved = true;
 				}
 				scheduleDraw();
+				return;
 			}
 
-			// hover detection: screen-space scan so hover works even when zoomed out
 			const rect = canvasEl.getBoundingClientRect();
-			const mx = e.clientX - rect.left;
-			const my = e.clientY - rect.top;
-			const found = findVisibleNodeAtScreen(mx, my);
-			//Lock Hover when a node is clicked
-			if (!lock){
-				hoveredNode.set(found);
-			hoverScreenX.set(mx);
-			hoverScreenY.set(my);
-			}
-			scheduleDraw();
+			updateHoverAt(event.clientX - rect.left, event.clientY - rect.top);
 		};
 
-		const onPointerUp = (e: PointerEvent) => {
+		const onPointerUp = (event: PointerEvent) => {
+			if (!isPanning) return;
 			isPanning = false;
+			const rect = canvasEl.getBoundingClientRect();
+			const mx = event.clientX - rect.left;
+			const my = event.clientY - rect.top;
 			if (!pointerMoved) {
-				const rect = canvasEl.getBoundingClientRect();
-				const mx = e.clientX - rect.left;
-				const my = e.clientY - rect.top;
-				const hit = findVisibleNodeAtScreen(mx, my);
-				if (hit) nodeClicks(hit);
+				const hit = getPickIndex(mx, my);
+				if (hit >= 0) handleNodeClick(hit);
+			} else if (!lock) {
+				updateHoverAt(mx, my);
 			}
 			try {
-				canvasEl.releasePointerCapture(e.pointerId);
+				canvasEl.releasePointerCapture(event.pointerId);
 			} catch {}
+		};
+
+		const onPointerLeave = () => {
+			if (!isPanning && !lock) clearHover();
 		};
 
 		canvasEl.addEventListener('wheel', onWheel, { passive: false });
 		canvasEl.addEventListener('pointerdown', onPointerDown);
 		canvasEl.addEventListener('pointermove', onPointerMove);
+		canvasEl.addEventListener('pointerleave', onPointerLeave);
 		window.addEventListener('pointerup', onPointerUp);
+		window.addEventListener('resize', resize);
 
-		loading = false;
-		scheduleDraw();
-
-		onDestroy(() => {
+		return () => {
+			generation += 1;
+			hoverToken += 1;
+			activeCancel?.();
+			activeCancel = null;
+			activeLoader?.destroy();
+			activeLoader = null;
+			window.removeEventListener('pointerup', onPointerUp);
 			window.removeEventListener('resize', resize);
 			canvasEl.removeEventListener('wheel', onWheel);
 			canvasEl.removeEventListener('pointerdown', onPointerDown);
 			canvasEl.removeEventListener('pointermove', onPointerMove);
-			window.removeEventListener('pointerup', onPointerUp);
+			canvasEl.removeEventListener('pointerleave', onPointerLeave);
 			if (raf) cancelAnimationFrame(raf);
-		});
+			raf = 0;
+			renderer?.destroy();
+			renderer = null;
+		};
 	});
-	function toggleLightMode() {
-		lightMode = !lightMode;
-		scheduleDraw();
-	}
-	$effect(() => {
-		console.log('Light mode changed:', lightMode);
-		console.log('Color By Ysws:', useYswsColor);
-		console.log('Edge Weight:', edgeWeight);
-		console.log('Node Size:', nodeSize);
-		console.log('Disable LOD:', disableLod);
-		scheduleDraw();
-	});
-	$effect(()=> {
-		console.log('Use Alternate File:', useAlternateFile);
-		loading = true;
-		loadRenderData().then(() => {loading = false;
-		scheduleDraw();}).catch((err) => {
-			console.error('Error loading render data:', err);
-			loading = false;
-		});
-		
-	})
-	let closed = $state(true);
 </script>
 
 <div class="screen {lightMode ? '' : 'dark'}">
@@ -554,6 +385,20 @@
 		>
 			<div class="size-20 border-3 border-gray-600 border-t-white rounded-full loader"></div>
 			<span>Loading the constellation..</span>
+			<span class="text-sm text-gray-400">{loadStage}</span>
+		</div>
+	{/if}
+	{#if loadError}
+		<div
+			class="absolute flex items-center justify-center h-screen w-screen bg-black/95 text-white p-6 z-500 flex-col gap-4 text-center"
+		>
+			<span class="max-w-2xl">{loadError}</span>
+			<button
+				class="rounded border border-gray-500 px-4 py-2 text-sm hover:bg-gray-800"
+				onclick={() => void loadGraphData()}
+			>
+				Try again
+			</button>
 		</div>
 	{/if}
 	<canvas
@@ -610,11 +455,17 @@
 				<input type="checkbox" name="" id="" bind:checked={disableLod} /><span>Disable LOD</span>
 			</div>
 			<div class="opt2 gap-3 {closed ? 'hidden' : 'flex'} items-center">
-				<input type="checkbox" name="" id="" bind:checked={useAlternateFile} /><span>Use Alternate File</span>
+				<input
+					type="checkbox"
+					name=""
+					id=""
+					checked={useAlternateFile}
+					onchange={onAlternateChange}
+				/><span>Use Alternate File</span>
 			</div>
 		</div>
 	</div>
-	<NodeOverlay hoveredNode={$hoveredNode} {lightMode} {toggleLightMode} />
+	<NodeOverlay {hoveredNode} {lightMode} />
 	<div class="bottom-5 absolute w-full flex items-center justify-center text-gray-400">
 		<div class="controls h-10 items-center gap-2 flex">
 			<svg
