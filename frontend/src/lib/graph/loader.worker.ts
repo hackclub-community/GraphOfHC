@@ -1,4 +1,5 @@
 import { COLORS } from '../colors';
+import { parseBinaryGraphSource } from './binary';
 import { parseGraphSource, type SourceNode } from './parser';
 import {
 	DEFAULT_NODE_COLOR,
@@ -22,19 +23,17 @@ function progress(stage: string, percent?: number) {
 	post({ type: 'progress', stage, percent });
 }
 
-async function readResponseText(
+async function readResponseBytes(
 	response: Response,
 	onProgress: (ratio: number) => void
-): Promise<string> {
+): Promise<Uint8Array> {
 	const total = Number(response.headers.get('content-length')) || 0;
-	if (!response.body) return response.text();
+	if (!response.body) return new Uint8Array(await response.arrayBuffer());
 
 	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	const chunks: string[] = [];
+	const chunks: Uint8Array[] = [];
 	let received = 0;
 	let lastReported = -1;
-	let gzip = false;
 
 	const report = (ratio: number) => {
 		const value = Math.min(0.95, ratio);
@@ -45,20 +44,20 @@ async function readResponseText(
 		}
 	};
 	const reportRawBytes = (bytes: number) => {
-		report(total > 0 ? bytes / total : bytes / (160 * 1024 * 1024));
+		report(total > 0 ? bytes / total : bytes / (8 * 1024 * 1024));
 	};
 
 	let first: ReadableStreamReadResult<Uint8Array>;
 	for (;;) {
 		first = await reader.read();
-		if (first.done) return '';
+		if (first.done) return new Uint8Array(0);
 		if (first.value && first.value.byteLength > 0) break;
 	}
 	const firstValue = first.value;
 
 	// A server that sets Content-Encoding: gzip is already decompressed by fetch.
-	// Sniff the bytes so a bare `.json.gz` asset is also handled transparently.
-	gzip = firstValue.byteLength >= 2 && firstValue[0] === 0x1f && firstValue[1] === 0x8b;
+	// Sniff the bytes so a bare `.bin.gz` / `.json.gz` asset is also handled.
+	const gzip = firstValue.byteLength >= 2 && firstValue[0] === 0x1f && firstValue[1] === 0x8b;
 	if (gzip && typeof DecompressionStream === 'undefined') {
 		throw new Error(
 			'This graph is gzip-compressed, but this browser does not support DecompressionStream.'
@@ -66,6 +65,7 @@ async function readResponseText(
 	}
 
 	let bodyReader: ReadableStreamDefaultReader<Uint8Array>;
+	let totalLength = 0;
 	let decompressedBytes = 0;
 
 	if (gzip) {
@@ -98,7 +98,8 @@ async function readResponseText(
 	} else {
 		received += firstValue.byteLength;
 		reportRawBytes(received);
-		chunks.push(decoder.decode(firstValue, { stream: true }));
+		chunks.push(firstValue);
+		totalLength += firstValue.byteLength;
 		bodyReader = reader;
 	}
 
@@ -106,15 +107,32 @@ async function readResponseText(
 		const { done, value } = await bodyReader.read();
 		if (done) break;
 		if (!value || value.byteLength === 0) continue;
+		chunks.push(value);
+		totalLength += value.byteLength;
 		if (gzip) {
 			decompressedBytes += value.byteLength;
 			// With no content-length, estimate progress from decompressed output.
-			if (total === 0) report(decompressedBytes / (160 * 1024 * 1024));
+			if (total === 0) report(decompressedBytes / (8 * 1024 * 1024));
 		}
-		chunks.push(decoder.decode(value, { stream: true }));
 	}
-	chunks.push(decoder.decode());
-	return chunks.join('');
+
+	const output = new Uint8Array(totalLength);
+	let offset = 0;
+	for (const chunk of chunks) {
+		output.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return output;
+}
+
+function isBinaryRenderGraph(bytes: Uint8Array): boolean {
+	return (
+		bytes.byteLength >= 4 &&
+		bytes[0] === 0x43 && // C
+		bytes[1] === 0x47 && // G
+		bytes[2] === 0x52 && // R
+		bytes[3] === 0x42 // B
+	);
 }
 
 async function loadGraph(url: string) {
@@ -125,10 +143,18 @@ async function loadGraph(url: string) {
 	}
 
 	progress('Downloading source data');
-	let text = await readResponseText(response, (ratio) => progress('Reading graph data', ratio));
-	progress('Parsing source file');
-	const parsed = parseGraphSource(text);
-	text = '';
+	const bytes = await readResponseBytes(response, (ratio) =>
+		progress('Reading graph data', ratio)
+	);
+	let parsed;
+	if (isBinaryRenderGraph(bytes)) {
+		progress('Parsing binary graph');
+		parsed = await parseBinaryGraphSource(bytes);
+	} else {
+		progress('Parsing source file');
+		const text = new TextDecoder().decode(bytes);
+		parsed = parseGraphSource(text);
+	}
 	progress('Packing nodes and colors');
 
 	const palette = parsed.palette;
@@ -335,7 +361,9 @@ function sendMeta(requestId: number, index: number) {
 		return;
 	}
 	const yswsColor =
-		typeof node.ysws === 'string' && COLORS[node.ysws] ? COLORS[node.ysws] : DEFAULT_NODE_COLOR;
+		typeof node.ysws === 'string' && node.ysws !== 'placeholder' && COLORS[node.ysws]
+			? COLORS[node.ysws]
+			: node.color ?? DEFAULT_NODE_COLOR;
 	const meta: GraphNodeMeta = {
 		id: node.id,
 		name: node.name,

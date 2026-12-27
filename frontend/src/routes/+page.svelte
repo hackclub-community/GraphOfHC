@@ -199,7 +199,7 @@
 		loadError = null;
 		loadStage = 'Opening source file';
 
-		const url = useAlternateFile ? '/render-graph-alternate.json' : '/render-graph.json.gz';
+		const url = useAlternateFile ? '/render-graph-alternate.json' : '/render-graph.bin.gz';
 		const handle: GraphLoadHandle = startGraphLoad(url, currentGeneration, (progress) => {
 			if (currentGeneration !== generation) return;
 			loadStage =
