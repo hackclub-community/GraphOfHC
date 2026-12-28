@@ -14,7 +14,7 @@ the compact `CGRB` binary format produced by `scripts/renderCompression.ts`.
 | --- | --- |
 | `types.ts` | Source metadata, packed graph, camera, stats, and worker message types; default colors |
 | `parser.ts` | Streaming JSON scanner and palette interning for source files |
-| `binary.ts` | `CGRB` v1 decoder |
+| `binary.ts` | `CGRB` v1/v2 decoder |
 | `loader.worker.ts` | Fetch, decompression, parse, sorting, adjacency, spatial grid, packing |
 | `loader.ts` | Worker lifecycle, progress, generation, and lazy metadata lookup |
 | `colors.ts` | CSS color validation and RGBA palette resolution |
@@ -51,18 +51,19 @@ that appears before `nodes` is buffered as lightweight records until nodes are a
 with an unknown endpoint or a self-loop are dropped. Edge weight is clamped to `0.0001..1`, with
 `0.1` as the fallback for a missing or non-finite value.
 
-### Binary source (`CGRB` version 1)
+### Binary source (`CGRB` version 2)
 
-The binary layout is defined by `scripts/renderCompression.ts` and decoded by `binary.ts`. It is
-a 112-plus-byte little-endian header with six sections:
+The binary layout is defined by `scripts/renderCompression.ts` and decoded by `binary.ts`. The
+current writer emits a 112-byte little-endian header with six sections; v1 files are still
+accepted for fallback:
 
 | Section | Contents |
 | --- | --- |
 | Palette | Three RGB bytes per entry |
 | Community | Optional sibling color id per community |
-| Nodes | `x` and `y` as Float32, community id as Uint16, color id as Uint16 |
+| Nodes | `x` and `y` as Float32, community/color ids as Uint16, then packed 10–16-bit hours in v2 |
 | Edges | CSR offsets per node, then 16- or 32-bit target indices |
-| Strings | Node names and ids, either raw or deflated |
+| Strings | Node names and ids, plus length-prefixed YSWS text in v2, either raw or deflated |
 | Overrides | Optional edge-index to color-id overrides |
 
 Edges are stored once, owned by the lower-index endpoint. An edge receives its color from:
@@ -75,11 +76,14 @@ Edges are stored once, owned by the lower-index endpoint. An edge receives its c
 The binary format has limitations that the frontend accounts for:
 
 - It has no edge weights, so every edge gets weight `0.5`.
-- It has no radius, YSWS, description, hours, or URLs. Node radius is derived from degree:
-  `max(0.2, round(((degree ^ 0.6) / 4.84) * 1.3, 2))`. Missing metadata is filled with
-  `"placeholder"`.
-- It has no YSWS information. `nodeYswsColorId` is a copy of the file node color ids, so Color By
-  YSWS does not change node colors for a binary graph. Edges still switch to the default gray.
+- It still omits descriptions, code URLs, and demo URLs; those metadata fields are filled with
+  `"placeholder"`. Names, IDs, YSWS, hours, and colors are decoded.
+- Node radius is derived from `hours` with the JSON formula
+  `max(0.2, round(((hours ^ 0.6) / 4.84) * 1.3, 2))`. Legacy v1 binaries fall back to degree-based
+  radius and placeholders for YSWS/hours.
+- In v2, `nodeYswsColorId` is resolved from the decoded YSWS name through `COLORS`, matching the
+  JSON parser; unknown YSWS names use the light-gray default. v1 binaries copy the regular node
+  color ids.
 - Deflated strings require `DecompressionStream('deflate')`. Gzip files require
   `DecompressionStream('gzip')`.
 - The format stores palette colors as `#rrggbb`; file colors are therefore opaque on this path.
@@ -108,8 +112,9 @@ Both format decoders return the same intermediate shape:
 
 Palette ids `0` and `1` always exist for the defaults `#d3d3d3` (node) and `#808080` (edge).
 Source colors are interned as raw strings; validity is checked later on the main thread. For JSON
-sources, the YSWS color id is interned from `COLORS[node.ysws]`, or from the light-gray default
-when the YSWS name is unknown. For binary sources, YSWS ids copy the file ids as noted above.
+and v2 binary sources, the YSWS color id is interned from `COLORS[node.ysws]`, or from the
+light-gray default when the YSWS name is unknown. For legacy v1 binary sources, YSWS ids copy the
+file ids as noted above.
 
 ### 3. Rank and pack
 
@@ -207,10 +212,9 @@ Effective results:
 
 | State | Node | Edge |
 | --- | --- | --- |
-| Color By YSWS off, JSON source | node `color`, otherwise light gray | edge `color`, otherwise gray |
-| Color By YSWS off, binary source | decoded palette color | decoded binary edge color |
-| Color By YSWS on, JSON source | `COLORS[ysws]`, otherwise light gray | gray |
-| Color By YSWS on, binary source | decoded node color (no YSWS data) | gray |
+| Color By YSWS off, JSON / binary v2 | node `color`, otherwise light gray | edge `color`, otherwise gray |
+| Color By YSWS on, JSON / binary v2 | `COLORS[ysws]`, otherwise light gray | gray |
+| Color By YSWS on, legacy binary v1 | decoded node color (no YSWS data) | gray |
 
 The overlay receives `displayColor` from the page, computed from the hovered node's metadata with
 `normalizeCssColor` and the same YSWS choice. The page updates `displayColor` in its settings
@@ -221,8 +225,8 @@ does not affect alpha.
 One detail differs between canvas and overlay: the worker's metadata `yswsColor` falls back to
 the node's file color when the YSWS name is unknown, while the GPU's YSWS color id falls back to
 the light-gray default. For an unknown YSWS with a custom file color, the canvas and the overlay
-badge can therefore show different colors. On binary graphs there is no YSWS metadata at all, so
-both use the node's file color.
+badge can therefore show different colors. Legacy v1 binary graphs still use the node's file
+color because they carry no YSWS metadata.
 
 ## Camera and sizing
 
@@ -498,7 +502,8 @@ Current implementation limits, as opposed to the behavior above:
   quality responds to the interval between scheduled render frames.
 - Graph data is not cached between file switches. Node metadata is cached only for the 256 most
   recently resolved nodes, and only while that graph's worker is alive.
-- A binary graph has no weights, radii, YSWS labels, or descriptive metadata, so those behaviors
-  are reduced or placeholder-based on that path.
+- A binary graph has no edge weights or descriptive metadata, so LOD edge ordering and
+  descriptions/links are reduced or placeholder-based on that path. Radii, YSWS labels, hours, and
+  YSWS coloring are restored by the v2 format.
 - The alternate checkbox currently points at `/render-graph-alternate.json`, which must exist as
   a static asset for the alternate view to load.

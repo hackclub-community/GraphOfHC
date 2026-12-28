@@ -20,8 +20,10 @@ Only the fields needed to render the graph are included.
 - `y` coordinate
 - `communityId`
 - `color`
+- `ysws` (UTF-8 text)
+- `hours` (packed 10–12 bits, or 16 bits when larger)
 
-Everything else is omitted, including `radius`, `hours`, `ysws`, `code_url`, `demo_url`, and `description`.
+Node `radius` is derived from `hours` using the same formula as the JSON path. `code_url`, `demo_url`, and `description` remain omitted.
 
 ### Per edge
 
@@ -52,7 +54,7 @@ The reader validates the magic bytes, version, and every section boundary before
 The header contains:
 
 - Magic bytes: `CGRB`
-- Format version: `u16` (currently `1`)
+- Format version: `u16` (currently `2`; v1 files remain readable for fallback)
 - Header size: `u16`
 - `nodeCount`: `u32`
 - `edgeCount`: `u32`
@@ -62,7 +64,8 @@ The header contains:
 - `defaultEdgeColorId`: `u16`
 - `defaultInterEdgeColorId`: `u16`
 - `indexWidth`: `u8` (`2` for 16-bit node indices, `4` when there are more than 65,535 nodes)
-- `stringCodec`: `u8` (`0` = DEFLATE)
+- `stringCodec`: `u8` (`0` = raw, `1` = DEFLATE)
+- `hoursBits` (v2, byte at offset 34): `u8` (`10`, `11`, `12`, or `16`)
 - `stringRawSize`: `u32`
 - Graph bounds: `minX`, `maxX`, `minY`, `maxY` (`f32`)
 - Section directory: offset and length (`u32`) for each section
@@ -96,18 +99,25 @@ Node data is stored in columnar typed arrays, preserving the node order from `re
 
 That is 12 bytes per node for geometry and attributes.
 
+After the 12-byte columns, v2 appends a packed `hours` bitstream of
+`ceil(nodeCount * hoursBits / 8)` bytes. Values are packed LSB-first. The writer
+chooses the smallest width among 10/11/12 bits that leaves room for an
+all-ones missing sentinel, otherwise it uses 16 bits. The current graph
+(integer hours `0..658`) uses 10 bits.
+
 ### Node Strings
 
-Node names and IDs are UTF-8 strings stored in one DEFLATE-compressed section. When decompressed, the section has this layout:
+Node names, IDs, and YSWS names are UTF-8 strings stored in one DEFLATE-compressed section. When decompressed, the section has this layout:
 
 ```text
 u32 nameOffsets[nodeCount + 1]
 u32 idOffsets[nodeCount + 1]
 nameBytes...
 idBytes...
+[varint yswsByteLength + yswsBytes] * nodeCount
 ```
 
-The header records both the compressed size and the uncompressed size. String compression is necessary because names alone are ~3.1 MB and IDs are ~1.0 MB in raw form, which would exceed the size budget without compression.
+The header records both the compressed size and the uncompressed size. String compression is necessary because names alone are ~3.1 MB and IDs are ~1.0 MB in raw form, which would exceed the size budget without compression. YSWS names are heavily repeated, and length-prefixing them in this deflated section compresses much better than storing a separate 32-bit offset table.
 
 The worker keeps the decompressed string buffers and offset tables in memory and decodes individual names/IDs lazily when a node is hovered, instead of creating all 59k JavaScript strings up front.
 
@@ -193,11 +203,12 @@ For the current graph (59,282 nodes, 631,171 edges):
 | Section | Approximate size |
 |---|---:|
 | Node columns (`x`, `y`, `communityId`, `colorId`) | ~0.71 MB |
+| Packed 10-bit hours | ~0.07 MB |
 | Edge offsets and 16-bit target indices | ~1.50 MB |
-| Compressed node names and IDs, including offsets | ~1.8–1.9 MB |
+| Compressed node names, IDs, and YSWS text | ~1.95 MB |
 | Palette, community table, header, overrides | ~2 KB |
-| **Total uncompressed `.bin`** | **~4.0–4.2 MB** |
-| **Gzipped `.bin.gz`** | **~3.6–4.1 MB** |
+| **Total `.bin`** | **~3.99 MiB (4,184,020 B)** |
+| **Gzipped `.bin.gz`** | **~3.69 MiB (3,873,858 B)** |
 
 This is roughly 70 bytes per node including edge storage, well below the 6 MB target.
 
@@ -262,12 +273,13 @@ After download/decompression:
 
 ### Packing Differences for Binary Inputs
 
-Because the binary format omits radius and edge weight:
+Because the binary format omits edge weight and descriptive metadata:
 
-- **Node radius** is derived from node degree, for example `0.3 + 0.25 * log1p(degree)`, so node sizes and visual importance still vary.
+- **Node radius** is derived from `hours` with the same formula as the JSON path, restoring node sizes, hover rings, and importance ordering. Legacy v1 binaries fall back to degree-based radius.
 - **Edge ranking** for LOD uses endpoint importance and input order instead of edge weight.
 - **Adjacency** is reconstructed in both directions from the single stored edge record.
-- **Node metadata** returned on hover contains only `id`, `name`, and `color`; YSWS metadata is unavailable.
+- **Node metadata** returned on hover includes `id`, `name`, `ysws`, `hours`, `color`, and the resolved YSWS color. `code_url`, `demo_url`, and `description` remain placeholders.
+- **Color By YSWS** works on v2 binaries by resolving each decoded YSWS string through the frontend `COLORS` palette.
 
 ---
 
@@ -275,8 +287,7 @@ Because the binary format omits radius and edge weight:
 
 Because the binary format stores only the fields listed above:
 
-- Hover details are limited to name, record ID, and color. Descriptions, hours, YSWS name, code URL, and demo URL are not available.
-- Node radius is derived from degree rather than hours.
-- Edge weights are not available, so low-zoom level-of-detail edge selection uses endpoint importance/order instead of weight ordering.
-- YSWS-based coloring cannot be reproduced because `ysws` is omitted.
-- Layout coordinates, communities, and node/edge colors are preserved exactly.
+- Hover details include name, record ID, YSWS, hours, and color. Descriptions, code URL, and demo URL are still omitted and use placeholders.
+- Node radius is restored from hours; edge weights remain omitted, so low-zoom level-of-detail edge selection uses endpoint importance/order instead of weight ordering.
+- YSWS-based coloring is supported again through the decoded YSWS strings.
+- Layout coordinates, communities, node/edge colors, and community-based edge color inference are preserved exactly.

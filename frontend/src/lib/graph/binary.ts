@@ -1,9 +1,12 @@
+import { COLORS } from '../colors';
 import type { ParsedGraphSource, SourceNode } from './parser';
 import { DEFAULT_NODE_COLOR } from './types';
 
 const BINARY_MAGIC = 'CGRB';
-const BINARY_VERSION = 1;
+const BINARY_VERSION = 2;
 const MIN_HEADER_SIZE = 112;
+const SUPPORTED_VERSIONS = new Set([1, 2]);
+const HOURS_BITS_VALUES = new Set([10, 11, 12, 16]);
 
 const SECTION_COUNT = 6;
 const SECTION_PALETTE = 0;
@@ -26,10 +29,39 @@ function rgbToHex(r: number, g: number, b: number): string {
 }
 
 function deriveRadius(degree: number): number {
-	// Radius is not stored in the binary format. Reuse the hours-based visual
-	// formula with degree as a proxy so larger hubs stay visually prominent.
+	// Legacy v1 fallback: reuse the hours-based visual formula with degree as a
+	// proxy so larger hubs stay visually prominent.
 	const value = (Math.pow(Math.max(0, degree), 0.6) / 4.84) * 1.3;
 	return Math.max(0.2, Math.round(value * 100) / 100);
+}
+
+function computeRadiusFromHours(hours: number | undefined): number {
+	if (hours === undefined) return 0.2;
+	const safeHours = Math.max(0, hours);
+	return Math.round((Math.pow(safeHours, 0.6) / 4.84) * 1.3 * 100) / 100;
+}
+
+function readVarint(
+	view: DataView,
+	offset: number,
+	end: number
+): { value: number; next: number } {
+	let value = 0;
+	let multiplier = 1;
+	let cursor = offset;
+	for (;;) {
+		if (cursor >= end) {
+			throw new Error('Invalid binary graph: truncated YSWS string length.');
+		}
+		const byte = view.getUint8(cursor);
+		cursor += 1;
+		value += (byte & 0x7f) * multiplier;
+		if ((byte & 0x80) === 0) return { value, next: cursor };
+		multiplier *= 128;
+		if (multiplier > 2 ** 35) {
+			throw new Error('Invalid binary graph: YSWS string length varint is too large.');
+		}
+	}
 }
 
 async function inflateDeflate(compressed: Uint8Array, expectedSize: number): Promise<Uint8Array> {
@@ -100,7 +132,7 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 		throw new Error('Invalid binary graph: bad magic.');
 	}
 	const version = view.getUint16(4, true);
-	if (version !== BINARY_VERSION) {
+	if (!SUPPORTED_VERSIONS.has(version)) {
 		throw new Error(`Unsupported binary graph version ${version}.`);
 	}
 	const headerSize = view.getUint16(6, true);
@@ -117,10 +149,14 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 	const defaultInterEdgeColorId = view.getUint16(30, true);
 	const indexWidth = view.getUint8(32);
 	const stringCodec = view.getUint8(33);
+	const hoursBits = version >= 2 ? view.getUint8(34) : 0;
 	const stringRawSize = view.getUint32(36, true);
 
 	if (indexWidth !== 2 && indexWidth !== 4) {
 		throw new Error(`Invalid binary graph: unsupported index width ${indexWidth}.`);
+	}
+	if (version >= 2 && !HOURS_BITS_VALUES.has(hoursBits)) {
+		throw new Error(`Invalid binary graph: unsupported hours bit width ${hoursBits}.`);
 	}
 	if (nodeCount > 0 && indexWidth === 2 && nodeCount > 0x10000) {
 		throw new Error('Invalid binary graph: 16-bit node indices cannot address this graph.');
@@ -159,13 +195,16 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 	}
 
 	const nodeSection = readSection(view, data.byteLength, SECTION_NODES);
-	if (nodeSection.length !== nodeCount * 12) {
+	const packedHoursSize =
+		version >= 2 ? Math.ceil((nodeCount * hoursBits) / 8) : 0;
+	if (nodeSection.length !== nodeCount * 12 + packedHoursSize) {
 		throw new Error('Invalid binary graph: node section size mismatch.');
 	}
 	const xs = new Float32Array(nodeCount);
 	const ys = new Float32Array(nodeCount);
 	const communities = new Uint16Array(nodeCount);
 	const nodeColorId = new Uint32Array(nodeCount);
+	const hours = new Array<number | undefined>(nodeCount);
 	const xBase = nodeSection.offset;
 	const yBase = xBase + nodeCount * 4;
 	const communityBase = yBase + nodeCount * 4;
@@ -185,6 +224,21 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 			throw new Error(`Invalid binary graph: node ${i} has non-finite coordinates.`);
 		}
 		nodeColorId[i] = colorId;
+	}
+	if (version >= 2) {
+		const hoursBase = colorBase + nodeCount * 2;
+		const sentinel = (1 << hoursBits) - 1;
+		for (let i = 0; i < nodeCount; i += 1) {
+			let packed = 0;
+			const bitStart = i * hoursBits;
+			for (let bit = 0; bit < hoursBits; bit += 1) {
+				const bitPos = bitStart + bit;
+				const bitValue =
+					(view.getUint8(hoursBase + (bitPos >> 3)) >> (bitPos & 7)) & 1;
+				packed |= bitValue << bit;
+			}
+			hours[i] = packed === sentinel ? undefined : packed;
+		}
 	}
 
 	const stringSection = readSection(view, data.byteLength, SECTION_STRINGS);
@@ -241,6 +295,24 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 			throw new Error(`Invalid binary graph: node ${i} id offsets are invalid.`);
 		}
 		ids[i] = decoder.decode(stringRaw.subarray(idsByteStart + idStart, idsByteStart + idEnd));
+	}
+
+	const ysws: string[] = new Array(nodeCount).fill(PLACEHOLDER);
+	if (version >= 2) {
+		let cursor = idsByteStart + idsByteLength;
+		for (let i = 0; i < nodeCount; i += 1) {
+			const lengthInfo = readVarint(rawView, cursor, stringRaw.byteLength);
+			cursor = lengthInfo.next;
+			const end = cursor + lengthInfo.value;
+			if (end > stringRaw.byteLength) {
+				throw new Error(`Invalid binary graph: node ${i} YSWS string exceeds strings.`);
+			}
+			ysws[i] = decoder.decode(stringRaw.subarray(cursor, end));
+			cursor = end;
+		}
+		if (cursor !== stringRaw.byteLength) {
+			throw new Error('Invalid binary graph: trailing data after YSWS strings.');
+		}
 	}
 
 	const edgeSection = readSection(view, data.byteLength, SECTION_EDGES);
@@ -341,25 +413,52 @@ export async function parseBinaryGraphSource(data: Uint8Array): Promise<ParsedGr
 	const rawNodes: SourceNode[] = new Array(nodeCount);
 	for (let i = 0; i < nodeCount; i += 1) {
 		const colorId = nodeColorId[i];
+		const nodeHours = version >= 2 ? hours[i] : undefined;
 		rawNodes[i] = {
 			id: ids[i],
 			name: names[i],
-			// Fields omitted by the binary format are exposed as placeholders so
-			// the existing hover/metadata UI has well-defined values.
-			ysws: PLACEHOLDER,
+			// URLs and descriptions are still omitted by the binary format.
+			ysws: version >= 2 ? ysws[i] : PLACEHOLDER,
 			code_url: PLACEHOLDER,
 			demo_url: PLACEHOLDER,
 			description: PLACEHOLDER,
-			hours: PLACEHOLDER,
+			hours: version >= 2 ? nodeHours : PLACEHOLDER,
 			color: palette[colorId] ?? palette[defaultNodeColorId] ?? DEFAULT_NODE_COLOR,
 			x: xs[i],
 			y: ys[i],
-			radius: deriveRadius(rawDegree[i])
+			radius: version >= 2 ? computeRadiusFromHours(nodeHours) : deriveRadius(rawDegree[i])
 		};
 	}
 
-	// No ysws data in the binary format; use the regular node color for that palette.
-	const nodeYswsColorId = new Uint32Array(nodeColorId);
+	let nodeYswsColorId: Uint32Array;
+	if (version >= 2) {
+		const colorIds = new Map<string, number>();
+		for (let i = 0; i < palette.length; i += 1) {
+			const key = palette[i].toLowerCase();
+			if (!colorIds.has(key)) colorIds.set(key, i);
+		}
+		const internColor = (value: string): number => {
+			const key = value.trim().toLowerCase();
+			const existing = colorIds.get(key);
+			if (existing !== undefined) return existing;
+			const id = palette.length;
+			palette.push(key);
+			colorIds.set(key, id);
+			return id;
+		};
+		const defaultYswsColorId = internColor(DEFAULT_NODE_COLOR);
+		nodeYswsColorId = new Uint32Array(nodeCount);
+		for (let i = 0; i < nodeCount; i += 1) {
+			const yswsName = ysws[i];
+			const yswsColor = COLORS[yswsName];
+			nodeYswsColorId[i] = yswsColor
+				? internColor(yswsColor)
+				: defaultYswsColorId;
+		}
+	} else {
+		// v1 has no YSWS data; preserve its regular node color behavior.
+		nodeYswsColorId = new Uint32Array(nodeColorId);
+	}
 
 	return {
 		rawNodes,

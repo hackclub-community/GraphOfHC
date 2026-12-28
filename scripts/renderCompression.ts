@@ -13,7 +13,7 @@ import * as zlib from "zlib";
  */
 
 export const BINARY_MAGIC = "CGRB";
-export const BINARY_VERSION = 1;
+export const BINARY_VERSION = 2;
 export const BINARY_HEADER_SIZE = 112;
 
 const STRING_CODEC_RAW = 0;
@@ -46,6 +46,8 @@ interface ParsedGraph {
   ys: number[];
   communityIds: number[];
   nodeColors: string[];
+  ysws: string[];
+  hours: Array<number | null>;
   edgeOwner: number[];
   edgeTarget: number[];
   edgeColors: string[];
@@ -60,6 +62,9 @@ interface EncodedGraph {
   ys: number[];
   communityIds: number[];
   nodeColorIds: Uint16Array;
+  ysws: string[];
+  hours: Array<number | null>;
+  hoursBits: number;
   edgeOffsets: Uint32Array;
   edgeOwners: Uint32Array;
   edgeTargets: Uint32Array;
@@ -68,6 +73,84 @@ interface EncodedGraph {
   indexWidth: number;
   siblingColors: Uint16Array;
 }
+
+const normalizeHours = (value: unknown): number | null => {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const match = /-?\d+(?:\.\d+)?/.exec(value);
+    if (match) {
+      const parsed = Number(match[0]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  }
+  return null;
+};
+
+const validateHours = (value: number): void => {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`Unsupported hours value "${value}"; expected a non-negative integer.`);
+  }
+};
+
+const selectHoursBits = (hours: Array<number | null>): number => {
+  let maxHours = 0;
+  for (const value of hours) {
+    if (value === null) continue;
+    validateHours(value);
+    if (value > maxHours) maxHours = value;
+  }
+  for (const bits of [10, 11, 12]) {
+    if (maxHours <= (1 << bits) - 2) return bits;
+  }
+  if (maxHours > 0xfffe) {
+    throw new Error("Hours overflow the 16-bit unsigned range.");
+  }
+  return 16;
+};
+
+const varintLength = (value: number): number => {
+  let length = 1;
+  let remaining = value;
+  while (remaining >= 128) {
+    remaining = Math.floor(remaining / 128);
+    length += 1;
+  }
+  return length;
+};
+
+const writeVarint = (buffer: Buffer, offset: number, value: number): number => {
+  let remaining = value;
+  let cursor = offset;
+  while (remaining >= 128) {
+    buffer[cursor] = (remaining % 128) | 0x80;
+    remaining = Math.floor(remaining / 128);
+    cursor += 1;
+  }
+  buffer[cursor] = remaining;
+  return cursor + 1;
+};
+
+const readVarint = (buffer: Buffer, offset: number): { value: number; next: number } => {
+  let value = 0;
+  let multiplier = 1;
+  let cursor = offset;
+  for (;;) {
+    if (cursor >= buffer.length) {
+      throw new Error("Truncated varint in binary graph.");
+    }
+    const byte = buffer[cursor];
+    cursor += 1;
+    value += (byte & 0x7f) * multiplier;
+    if ((byte & 0x80) === 0) return { value, next: cursor };
+    multiplier *= 128;
+    if (multiplier > 2 ** 35) {
+      throw new Error("Varint is too large in binary graph.");
+    }
+  }
+};
 
 const getArgValue = (name: string): string | undefined => {
   const prefix = `--${name}=`;
@@ -130,6 +213,8 @@ class RenderJsonScanner {
         y: number;
         communityId: number;
         color: string;
+        ysws: string;
+        hours: unknown;
       }): void;
       onEdge(edge: { source: string; target: string; color: string }): void;
     }
@@ -211,6 +296,8 @@ class RenderJsonScanner {
     y: number;
     communityId: number;
     color: string;
+    ysws: string;
+    hours: unknown;
   } | null {
     this.i += 1; // {
     let id: unknown;
@@ -219,6 +306,8 @@ class RenderJsonScanner {
     let y: unknown;
     let communityId: unknown;
     let color: unknown;
+    let ysws: string | undefined;
+    let hours: unknown;
     this.skipWhitespace();
     if (this.peek() === 125) {
       this.i += 1;
@@ -244,6 +333,14 @@ class RenderJsonScanner {
         }
       } else if (key === "name") {
         if (this.peek() === 34) name = this.parseString();
+        else this.skipValue();
+      } else if (key === "ysws") {
+        if (this.peek() === 34) ysws = this.parseString();
+        else this.skipValue();
+      } else if (key === "hours") {
+        const c = this.peek();
+        if (c === 34) hours = this.parseString();
+        else if (this.isNumberStart(c)) hours = this.parseNumber();
         else this.skipValue();
       } else if (key === "x" || key === "y" || key === "communityId") {
         if (this.isNumberStart(this.peek())) {
@@ -284,7 +381,7 @@ class RenderJsonScanner {
     ) {
       throw new Error(`Invalid render node record for id "${String(id)}".`);
     }
-    return { id, name: name ?? "", x, y, communityId, color };
+    return { id, name: name ?? "", x, y, communityId, color, ysws: ysws ?? "", hours };
   }
 
   private parseEdges(): void {
@@ -585,6 +682,8 @@ function parseRenderJson(text: string): ParsedGraph {
   const ys: number[] = [];
   const communityIds: number[] = [];
   const nodeColors: string[] = [];
+  const ysws: string[] = [];
+  const hours: Array<number | null> = [];
   const idToIndex = new Map<string, number>();
 
   const edgeOwner: number[] = [];
@@ -606,6 +705,8 @@ function parseRenderJson(text: string): ParsedGraph {
       ys.push(node.y);
       communityIds.push(node.communityId);
       nodeColors.push(normalizeHexColor(node.color));
+      ysws.push(node.ysws);
+      hours.push(normalizeHours(node.hours));
     },
     onEdge(edge) {
       const a = idToIndex.get(edge.source);
@@ -653,6 +754,8 @@ function parseRenderJson(text: string): ParsedGraph {
     ys,
     communityIds,
     nodeColors,
+    ysws,
+    hours,
     edgeOwner,
     edgeTarget,
     edgeColors,
@@ -779,6 +882,7 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
   }
 
   const indexWidth = nodeCount <= 0x10000 ? 2 : 4;
+  const hoursBits = selectHoursBits(graph.hours);
 
   // Palette section: RGB triples.
   const paletteBuffer = Buffer.alloc(palette.length * 3);
@@ -795,8 +899,9 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
     communityBuffer.writeUInt16LE(siblingColors[c], c * 2);
   }
 
-  // Node columns: x f32[], y f32[], community u16[], colorId u16[].
-  const nodeBuffer = Buffer.alloc(nodeCount * 12);
+  // Node columns: x f32[], y f32[], community u16[], colorId u16[], packed hours.
+  const packedHoursSize = Math.ceil((nodeCount * hoursBits) / 8);
+  const nodeBuffer = Buffer.alloc(nodeCount * 12 + packedHoursSize);
   let nodeOffset = 0;
   for (let i = 0; i < nodeCount; i += 1) {
     nodeBuffer.writeFloatLE(graph.xs[i], nodeOffset);
@@ -813,6 +918,18 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
   for (let i = 0; i < nodeCount; i += 1) {
     nodeBuffer.writeUInt16LE(nodeColorIds[i], nodeOffset);
     nodeOffset += 2;
+  }
+  const hoursSentinel = (1 << hoursBits) - 1;
+  let hoursBitOffset = 0;
+  for (let i = 0; i < nodeCount; i += 1) {
+    const value = graph.hours[i] === null ? hoursSentinel : graph.hours[i]!;
+    for (let bit = 0; bit < hoursBits; bit += 1) {
+      if ((value >> bit) & 1) {
+        const byteIndex = nodeOffset + (hoursBitOffset >> 3);
+        nodeBuffer[byteIndex] |= 1 << (hoursBitOffset & 7);
+      }
+      hoursBitOffset += 1;
+    }
   }
 
   // Edge section: offsets u32[n+1], then target indices.
@@ -831,17 +948,21 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
     }
   }
 
-  // Strings section: deflated [name offsets][id offsets][name bytes][id bytes].
+  // Strings section: deflated
+  // [name offsets][id offsets][name bytes][id bytes][varint ysws length + ysws bytes]...
   const offsetTableSize = (nodeCount + 1) * 4;
   const nameByteLengths = graph.names.map((value) => Buffer.byteLength(value, "utf8"));
   const idByteLengths = graph.ids.map((value) => Buffer.byteLength(value, "utf8"));
+  const yswsByteLengths = graph.ysws.map((value) => Buffer.byteLength(value, "utf8"));
   let nameBytesTotal = 0;
   let idBytesTotal = 0;
+  let yswsBytesTotal = 0;
   for (let i = 0; i < nodeCount; i += 1) {
     nameBytesTotal += nameByteLengths[i];
     idBytesTotal += idByteLengths[i];
+    yswsBytesTotal += varintLength(yswsByteLengths[i]) + yswsByteLengths[i];
   }
-  const stringRawSize = offsetTableSize * 2 + nameBytesTotal + idBytesTotal;
+  const stringRawSize = offsetTableSize * 2 + nameBytesTotal + idBytesTotal + yswsBytesTotal;
   const stringRaw = Buffer.alloc(stringRawSize);
   let offsetWrite = 0;
   let nameCursor = 0;
@@ -867,6 +988,13 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
   }
   for (let i = 0; i < nodeCount; i += 1) {
     bytesPos += stringRaw.write(graph.ids[i], bytesPos, idByteLengths[i], "utf8");
+  }
+  for (let i = 0; i < nodeCount; i += 1) {
+    bytesPos = writeVarint(stringRaw, bytesPos, yswsByteLengths[i]);
+    bytesPos += stringRaw.write(graph.ysws[i], bytesPos, yswsByteLengths[i], "utf8");
+  }
+  if (bytesPos !== stringRawSize) {
+    throw new Error(`String section layout mismatch: wrote ${bytesPos}, expected ${stringRawSize}.`);
   }
 
   const stringBuffer = zlib.deflateSync(stringRaw, { level: 9 });
@@ -911,7 +1039,8 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
   header.writeUInt16LE(defaultInterColorId, 30);
   header.writeUInt8(indexWidth, 32);
   header.writeUInt8(STRING_CODEC_DEFLATE, 33);
-  header.writeUInt16LE(0, 34);
+  header.writeUInt8(hoursBits, 34);
+  header.writeUInt8(0, 35);
   header.writeUInt32LE(stringRawSize, 36);
   for (let s = 0; s < SECTION_COUNT; s += 1) {
     header.writeUInt32LE(sectionOffsets[s], 40 + s * 8);
@@ -956,6 +1085,9 @@ function encodeRenderGraph(graph: ParsedGraph): EncodedGraph {
     ys: graph.ys,
     communityIds: graph.communityIds,
     nodeColorIds,
+    ysws: graph.ysws,
+    hours: graph.hours,
+    hoursBits,
     edgeOffsets,
     edgeOwners,
     edgeTargets,
@@ -983,10 +1115,12 @@ function verifyEncodedGraph(binary: Buffer, expected: EncodedGraph): void {
   const defaultInterColorId = view.getUint16(30, true);
   const indexWidth = view.getUint8(32);
   const stringCodec = view.getUint8(33);
+  const hoursBits = view.getUint8(34);
   if (nodeCount !== expected.ids.length) fail("nodeCount mismatch");
   if (edgeCount !== expected.edgeTargets.length) fail("edgeCount mismatch");
   if (paletteCount !== expected.palette.length) fail("paletteCount mismatch");
   if (indexWidth !== expected.indexWidth) fail("indexWidth mismatch");
+  if (hoursBits !== expected.hoursBits) fail("hoursBits mismatch");
   if (defaultInterColorId !== expected.defaultInterColorId) fail("inter color mismatch");
   if (communityCount !== expected.siblingColors.length) fail("communityCount mismatch");
 
@@ -1018,11 +1152,16 @@ function verifyEncodedGraph(binary: Buffer, expected: EncodedGraph): void {
   }
 
   const nodeSection = ensureSection(SECTION_NODES);
-  if (nodeSection.length !== nodeCount * 12) fail("node section size mismatch");
+  const packedHoursSize = Math.ceil((nodeCount * hoursBits) / 8);
+  if (nodeSection.length !== nodeCount * 12 + packedHoursSize) {
+    fail("node section size mismatch");
+  }
   const xBase = nodeSection.offset;
   const yBase = xBase + nodeCount * 4;
   const communityBase = yBase + nodeCount * 4;
   const colorBase = communityBase + nodeCount * 2;
+  const hoursBase = colorBase + nodeCount * 2;
+  const hoursSentinel = (1 << hoursBits) - 1;
   for (let i = 0; i < nodeCount; i += 1) {
     const x = view.getFloat32(xBase + i * 4, true);
     const y = view.getFloat32(yBase + i * 4, true);
@@ -1032,6 +1171,19 @@ function verifyEncodedGraph(binary: Buffer, expected: EncodedGraph): void {
     if (y !== Math.fround(expected.ys[i])) fail(`node ${i} y mismatch`);
     if (community !== expected.communityIds[i]) fail(`node ${i} community mismatch`);
     if (colorId !== expected.nodeColorIds[i]) fail(`node ${i} color mismatch`);
+    let packed = 0;
+    const bitStart = i * hoursBits;
+    for (let bit = 0; bit < hoursBits; bit += 1) {
+      const bitPos = bitStart + bit;
+      const bitValue = (binary[hoursBase + (bitPos >> 3)] >> (bitPos & 7)) & 1;
+      packed |= bitValue << bit;
+    }
+    const expectedHours = expected.hours[i];
+    if (expectedHours === null) {
+      if (packed !== hoursSentinel) fail(`node ${i} missing-hours sentinel mismatch`);
+    } else if (packed !== expectedHours) {
+      fail(`node ${i} hours mismatch`);
+    }
   }
 
   const edgeSection = ensureSection(SECTION_EDGES);
@@ -1078,7 +1230,8 @@ function verifyEncodedGraph(binary: Buffer, expected: EncodedGraph): void {
   const namesByteLength = rawView.getUint32(nodeCount * 4, true);
   const idsBytesStart = namesBytesStart + namesByteLength;
   const idsByteLength = rawView.getUint32(tableSize + nodeCount * 4, true);
-  if (stringRaw.length !== idsBytesStart + idsByteLength) fail("string bytes size mismatch");
+  let yswsCursor = idsBytesStart + idsByteLength;
+  if (yswsCursor > stringRaw.length) fail("string bytes size mismatch");
   for (let i = 0; i < nodeCount; i += 1) {
     const nStart = rawView.getUint32(i * 4, true);
     const nEnd = rawView.getUint32((i + 1) * 4, true);
@@ -1089,6 +1242,17 @@ function verifyEncodedGraph(binary: Buffer, expected: EncodedGraph): void {
     const id = stringRaw.toString("utf8", idsBytesStart + iStart, idsBytesStart + iEnd);
     if (id !== expected.ids[i]) fail(`node ${i} id mismatch`);
   }
+  for (let i = 0; i < nodeCount; i += 1) {
+    if (yswsCursor >= stringRaw.length) fail(`node ${i} ysws is missing`);
+    const lengthInfo = readVarint(stringRaw, yswsCursor);
+    yswsCursor = lengthInfo.next;
+    const yswsEnd = yswsCursor + lengthInfo.value;
+    if (yswsEnd > stringRaw.length) fail(`node ${i} ysws exceeds string section`);
+    const ysws = stringRaw.toString("utf8", yswsCursor, yswsEnd);
+    if (ysws !== expected.ysws[i]) fail(`node ${i} ysws mismatch`);
+    yswsCursor = yswsEnd;
+  }
+  if (yswsCursor !== stringRaw.length) fail("trailing data after ysws strings");
 
   // Verify edge colors via inference + sparse overrides.
   const overrideSection = ensureSection(SECTION_OVERRIDES);
