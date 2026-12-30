@@ -2,8 +2,15 @@
   "name": "constellation",
   "version": "1.0.0",
   "private": true,
-  "workspaces":[
-    "db",
-    "frontend"
-  ]
+  "workspaces": [
+    "web",
+    "db"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace @constellation/web",
+    "build": "npm run build --workspace @constellation/web",
+    "preview": "npm run preview --workspace @constellation/web",
+    "check": "npm run check --workspace @constellation/web",
+    "format": "npm run format --workspace @constellation/web"
+  }
 }

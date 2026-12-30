@@ -1,7 +1,7 @@
 # Graph Rendering
 
-This document describes the graph renderer as implemented in `frontend/src/lib/graph/` and
-`frontend/src/routes/+page.svelte`. It covers loading, packing, colors, the WebGL2 passes,
+This document describes the graph renderer as implemented in `web/src/lib/graph/` and
+`web/src/routes/+page.svelte`. It covers loading, packing, colors, the WebGL2 passes,
 adaptive detail, and interaction.
 
 The renderer loads a graph in a worker, uses WebGL2 instancing to draw nodes and edges, and keeps

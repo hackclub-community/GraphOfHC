@@ -236,7 +236,7 @@ Examples:
 
 ```bash
 npx ts-node renderCompression.ts --gzip
-npx ts-node renderCompression.ts --gzip --output=../frontend/static/render-graph.bin.gz
+npx ts-node renderCompression.ts --gzip --output=../web/static/render-graph.bin.gz
 ```
 
 Convenience package scripts:

@@ -1,5 +1,5 @@
 {
-	"name": "graphofhc",
+	"name": "@constellation/web",
 	"private": true,
 	"version": "0.0.1",
 	"type": "module",
@@ -41,9 +41,6 @@
 		"@vercel/analytics": "^2.0.1",
 		"dompurify": "^3.4.5",
 		"dotenv": "^17.4.2",
-		"graphology": "^0.26.0",
-		"graphology-layout-force": "^0.2.4",
-		"graphology-layout-forceatlas2": "^0.10.1",
 		"tailwindcss": "^4.3.0"
 	}
 }
