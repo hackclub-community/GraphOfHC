@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { drizzle, createPool } from 'drizzle-orm/postgres';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
 
-const pool = createPool(process.env.DATABASE_URL!);
+const pool = postgres(process.env.DATABASE_URL!);
 export const db = drizzle({ client: pool });
