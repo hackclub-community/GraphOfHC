@@ -1,4 +1,4 @@
-import { integer,real, index, pgTable, varchar, jsonb, boolean,check, halfvec } from "drizzle-orm/pg-core";
+import { integer,real, index, uniqueIndex, pgTable, varchar,timestamp, jsonb, boolean,check, halfvec } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 export const projectSearchVector = (table) => sql`(
   setweight(to_tsvector('english', coalesce(${table.name}, '')), 'A') ||
@@ -11,14 +11,17 @@ export const projects = pgTable(
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity().notNull(),
     recordId: varchar("rec_id").notNull().unique(),
-    name: varchar("name", { length: 255 }).notNull(),
+    name: varchar("name").notNull(),
     description: varchar("description").notNull(),
-    codeUrl: varchar("code_url").notNull().unique(),
+    codeUrl: varchar("code_url").notNull(),
     ysws: jsonb("ysws").notNull(), // In format {"ysws": hrs}
     demoUrl: varchar("demo_url").notNull(),
     embeddingsGenerated: boolean("embeddings_generated").notNull().default(false),
     graphed: boolean("graphed").notNull().default(false),
+    rendered: boolean("rendered").notNull().default(false),
     creator: varchar("creator").notNull(),
+    country: varchar("country").notNull(),
+    createdAt: timestamp("created_at", {}).notNull(),
   },
   (table) => [
     index("projects_search_idx").using(
@@ -33,6 +36,9 @@ export const projects = pgTable(
       "gin",
       sql`(${table.name} || ' ' || ${table.creator}) gin_trgm_ops`
     ),
+    // code_url can be very long (e.g. encoded Strudel programs), so index its hash
+    // instead of the raw value to stay within Postgres's btree size limit.
+    uniqueIndex("projects_code_url_hash_unique").on(sql`md5(${table.codeUrl})`),
   ]
 );
 export const embeddings = pgTable("embeddings", {
