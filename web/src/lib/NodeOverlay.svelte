@@ -9,6 +9,27 @@
   Hover on a node to see more information about the project, and click on the edges to see how projects are related. `;
 	let closed = $state(true);
 	let badgeColor = $derived(props.hoveredNode?.displayColor || '#d3d3d3');
+	const LOADING_PLACEHOLDER = 'loading...';
+	let codeUrl = $derived(
+		props.hoveredNode?.code_url && props.hoveredNode.code_url !== LOADING_PLACEHOLDER
+			? props.hoveredNode.code_url
+			: ''
+	);
+	let demoUrl = $derived(
+		props.hoveredNode?.demo_url && props.hoveredNode.demo_url !== LOADING_PLACEHOLDER
+			? props.hoveredNode.demo_url
+			: ''
+	);
+	let creator = $derived(props.hoveredNode?.creator?.trim() || '');
+	let loadingDetails = $derived(
+		props.hoveredNode !== null &&
+			!codeUrl &&
+			!demoUrl &&
+			!creator &&
+			(props.hoveredNode.description === LOADING_PLACEHOLDER ||
+				props.hoveredNode.code_url === LOADING_PLACEHOLDER ||
+				props.hoveredNode.demo_url === LOADING_PLACEHOLDER)
+	);
 </script>
 
 <div
@@ -55,15 +76,22 @@
 		>
 			{@html DOMPurify.sanitize(props.hoveredNode?.description || defaultDescription)}
 		</div>
-		<div class="border-t border-gray-500 px-4 flex items-center w-full h-10 text-gray-500">
-			{#if props.hoveredNode?.code_url}
-				<a href={props.hoveredNode.code_url} target="_blank" class="underline mr-4">Code</a>
+		<div class="border-t border-gray-500 px-4 flex items-center gap-4 w-full h-10 text-gray-500">
+			{#if codeUrl}
+				<a href={codeUrl} target="_blank" class="underline">Code</a>
 			{/if}
-			{#if props.hoveredNode?.demo_url}
-				<a href={props.hoveredNode.demo_url} target="_blank" class="underline">Demo</a>
+			{#if demoUrl}
+				<a href={demoUrl} target="_blank" class="underline">Demo</a>
 			{/if}
-			{#if !props.hoveredNode?.code_url && !props.hoveredNode?.demo_url}
-				Made with ❤️ by &nbsp; <a href="https://theutkarsh8939.dev" class="text-gray-500">Utkarsh</a>
+			{#if creator}
+				<span>by {creator}</span>
+			{/if}
+			{#if !codeUrl && !demoUrl && !creator}
+				{#if loadingDetails}
+					<span>loading...</span>
+				{:else}
+					Made with ❤️ by &nbsp; <a href="https://theutkarsh8939.dev" class="text-gray-500">Utkarsh</a>
+				{/if}
 			{/if}
 		</div>
 	</div>

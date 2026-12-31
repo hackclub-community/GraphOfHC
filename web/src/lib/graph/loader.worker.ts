@@ -361,7 +361,7 @@ function sendMeta(requestId: number, index: number) {
 		return;
 	}
 	const yswsColor =
-		typeof node.ysws === 'string' && node.ysws !== 'placeholder' && COLORS[node.ysws]
+		typeof node.ysws === 'string' && node.ysws !== 'loading...' && COLORS[node.ysws]
 			? COLORS[node.ysws]
 			: node.color ?? DEFAULT_NODE_COLOR;
 	const meta: GraphNodeMeta = {

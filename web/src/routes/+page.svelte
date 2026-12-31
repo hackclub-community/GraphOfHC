@@ -62,9 +62,63 @@
 
 	let hoveredIndex = -1;
 	let hoverToken = 0;
+	let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+	const HOVER_DETAIL_DELAY = 800;
 
 	const clamp = (value: number, min: number, max: number): number =>
 		Math.min(max, Math.max(min, value));
+
+	function clearHoverTimer() {
+		if (hoverTimer !== null) {
+			clearTimeout(hoverTimer);
+			hoverTimer = null;
+		}
+	}
+
+	function extractYsws(value: unknown): string | null {
+		if (typeof value === 'string') {
+			const trimmed = value.trim();
+			return trimmed && trimmed !== 'loading...' ? trimmed : null;
+		}
+		if (value && typeof value === 'object' && !Array.isArray(value)) {
+			const names = Object.keys(value as Record<string, unknown>);
+			return names.length > 0 ? names.join(', ') : null;
+		}
+		return null;
+	}
+
+	async function fetchProjectDetails(
+		projectId: string,
+		index: number,
+		token: number,
+		graph: PackedGraph
+	) {
+		try {
+			const response = await fetch(
+				`/api/getProjectData?projectId=${encodeURIComponent(projectId)}`
+			);
+			if (!response.ok) return;
+			const payload = await response.json();
+			const project = Array.isArray(payload) ? payload[0] : payload;
+			if (!project) return;
+			if (token !== hoverToken || hoveredIndex !== index || activeGraph !== graph) return;
+			if (!hoveredNode) return;
+
+			const updates: Partial<HoveredNode> = {};
+			if (typeof project.description === 'string') updates.description = project.description;
+			if (typeof project.codeUrl === 'string') updates.code_url = project.codeUrl;
+			else if (typeof project.code_url === 'string') updates.code_url = project.code_url;
+			if (typeof project.demoUrl === 'string') updates.demo_url = project.demoUrl;
+			else if (typeof project.demo_url === 'string') updates.demo_url = project.demo_url;
+			if (typeof project.creator === 'string') updates.creator = project.creator;
+			const ysws = extractYsws(project.ysws);
+			if (ysws) updates.ysws = ysws;
+
+			hoveredNode = { ...hoveredNode, ...updates };
+		} catch {
+			// Leave the placeholder metadata in place if the details request fails.
+		}
+	}
 
 	function applySettings() {
 		renderer?.setSettings({
@@ -129,6 +183,7 @@
 		if (index === hoveredIndex) return;
 		hoveredIndex = index;
 		const token = ++hoverToken;
+		clearHoverTimer();
 
 		if (index < 0) {
 			hoveredNode = null;
@@ -162,6 +217,13 @@
 			DEFAULT_NODE_COLOR
 		);
 		hoveredNode = { ...node, index, displayColor };
+
+		if (node.id) {
+			hoverTimer = setTimeout(() => {
+				hoverTimer = null;
+				void fetchProjectDetails(node.id, index, token, graph);
+			}, HOVER_DETAIL_DELAY);
+		}
 	}
 
 	function clearHover() {
@@ -363,6 +425,7 @@
 		return () => {
 			generation += 1;
 			hoverToken += 1;
+			clearHoverTimer();
 			activeCancel?.();
 			activeCancel = null;
 			activeLoader?.destroy();

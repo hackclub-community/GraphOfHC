@@ -8,6 +8,7 @@ export interface GraphNodeMeta {
 	code_url?: string;
 	demo_url?: string;
 	description?: string;
+	creator?: string;
 	hours?: number | string;
 	color?: string;
 	yswsColor?: string;

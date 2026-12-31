@@ -20,7 +20,7 @@ const STRING_CODEC_RAW = 0;
 const STRING_CODEC_DEFLATE = 1;
 const NO_SIBLING_COLOR = 0xffff;
 
-const PLACEHOLDER = 'placeholder';
+const PLACEHOLDER = 'loading...';
 
 function rgbToHex(r: number, g: number, b: number): string {
 	return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b
