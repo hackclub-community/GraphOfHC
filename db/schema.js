@@ -1,6 +1,6 @@
 import { integer,real, index, pgTable, varchar, jsonb, boolean,check, halfvec } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-export const projectSearchVector = (table: typeof projects) => sql`(
+export const projectSearchVector = (table) => sql`(
   setweight(to_tsvector('english', coalesce(${table.name}, '')), 'A') ||
   setweight(to_tsvector('english', coalesce(${table.creator}, '')), 'B') ||
   setweight(to_tsvector('english', coalesce(${table.description}, '')), 'C')

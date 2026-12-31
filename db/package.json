@@ -2,6 +2,16 @@
   "name": "@constellation/db",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js",
+      "default": "./index.js"
+    }
+  },
   "dependencies": {
     "drizzle-orm": "^0.45.4",
     "postgres": "^4.4.0"

@@ -4,7 +4,8 @@
   "private": true,
   "workspaces": [
     "web",
-    "db"
+    "db",
+    "scripts"
   ],
   "scripts": {
     "dev": "npm run dev --workspace @constellation/web",
