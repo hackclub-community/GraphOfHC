@@ -569,7 +569,7 @@
 	V71.12c0-10.364-6.892-19.146-16.333-22.012V16h5.688c58.638,0,106.343,47.711,106.343,106.356V293.662z"
 					fill="#99a1af"
 				/>
-			</svg> <span class="">Use Scrollwheel to Zoom, Drag to Move Around </span>
+			</svg> <span class="">Use Scrollwheel to Zoom, Drag to Move Around, Click to lock on a project </span>
 		</div>
 	</div>
 </div>
