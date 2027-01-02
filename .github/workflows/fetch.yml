@@ -1,0 +1,37 @@
+name: Fetch Ships Projects
+
+on:
+  schedule:
+    # Runs at 00:00 UTC every 5 days (1st, 6th, 11th, 16th, 21st, 26th, 31st).
+    - cron: "0 0 */5 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: fetch-ships-projects
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Fetch Ships API projects into Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run fetch runner
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npx tsx datagen/src/fetch-runner.ts

@@ -63,7 +63,7 @@ interface YswsEntry {
   country: string;
   createdAt: string;
 }
-const SHIPS_LAST_X_MONTHS = 0.5
+const SHIPS_LAST_X_MONTHS = 1
 const SHIPS_API_URL = "https://ships.hackclub.com/api/v2/ships"
 const SHIPS_SYNC_METADATA_KEY = "ships_sync_processed_ids"
 function md5(text: string): string {
