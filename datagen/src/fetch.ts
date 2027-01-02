@@ -63,7 +63,7 @@ interface YswsEntry {
   country: string;
   createdAt: string;
 }
-const SHIPS_LAST_X_MONTHS = 1
+const SHIPS_LAST_X_MONTHS = 0.5
 const SHIPS_API_URL = "https://ships.hackclub.com/api/v2/ships"
 const SHIPS_SYNC_METADATA_KEY = "ships_sync_processed_ids"
 function md5(text: string): string {
@@ -81,7 +81,19 @@ const getProcessedShipIds = async (): Promise<Set<string>> => {
 }
 const calculateDate = () => {
     const currentDate = new Date()
-    const dateXMonthsAgo = new Date(currentDate.setMonth(currentDate.getMonth() - SHIPS_LAST_X_MONTHS))
+
+    const wholeMonths = Math.trunc(SHIPS_LAST_X_MONTHS)
+    const fractionalMonths = SHIPS_LAST_X_MONTHS - wholeMonths
+
+
+    const dateXMonthsAgo = new Date(currentDate)
+    dateXMonthsAgo.setMonth(dateXMonthsAgo.getMonth() - wholeMonths)
+
+    if (fractionalMonths !== 0) {
+        const fractionalDays = Math.round(fractionalMonths * 30)
+        dateXMonthsAgo.setDate(dateXMonthsAgo.getDate() - fractionalDays)
+    }
+
     const dateISO = dateXMonthsAgo.toISOString().split('T')[0] // Get only the date part (YYYY-MM-DD)
     return dateISO
 }
