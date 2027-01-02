@@ -7,9 +7,9 @@ import * as zlib from "zlib";
  * binary format (`render.bin`) consumed by the frontend.
  *
  * Run from the ./scripts directory:
- *   npx tsx renderCompression.ts
- *   npx tsx renderCompression.ts --gzip
- *   npx tsx renderCompression.ts --verify
+ *   npx tsx zzz_renderCompression.ts
+ *   npx tsx zzz_renderCompression.ts --gzip
+ *   npx tsx zzz_renderCompression.ts --verify
  */
 
 export const BINARY_MAGIC = "CGRB";

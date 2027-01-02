@@ -7,7 +7,7 @@ function roundTo(value: number, precision = 2): number {
 }
 
 /**
- * Mirrors computeRadius from scripts/generateRenderData.ts so the layout
+ * Mirrors computeRadius from scripts/zzz_generateRenderData.ts so the layout
  * pipeline and the legacy renderer agree on project visual radii.
  */
 export function computeProjectRadius(

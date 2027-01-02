@@ -102,6 +102,16 @@ const parseShipTimestamp = (ship: ShipsArchiveEntry): number => {
   return Number.isFinite(time) ? time : Date.now();
 };
 
+const roundHours = (hours: number): number => Math.round(hours * 10) / 10;
+
+const stackToYsws = (stacks: Map<string, number>): Record<string, number> => {
+  const ysws: Record<string, number> = {};
+  for (const program of [...stacks.keys()].sort((a, b) => a.localeCompare(b))) {
+    ysws[program] = roundHours(stacks.get(program)!);
+  }
+  return ysws;
+};
+
 const buildProjectMetadata = (
   ship: ShipsArchiveEntry,
   codeUrl: string,
@@ -172,9 +182,18 @@ const main = async () => {
       project.representativeTime = timestamp;
     }
 
-    const programName = ship.program?.name?.trim();
+    // Stack every ship's hours into its program, matching fixUpdates.ts
+    const programName = ship.program?.name;
+    if (!programName) {
+      skippedInvalidHours++;
+      continue;
+    }
+    if (ship.hours === null || ship.hours === undefined) {
+      skippedInvalidHours++;
+      continue;
+    }
     const hours = Number(ship.hours);
-    if (!programName || ship.hours === null || ship.hours === undefined || !Number.isFinite(hours)) {
+    if (!Number.isFinite(hours)) {
       skippedInvalidHours++;
       continue;
     }
@@ -186,7 +205,7 @@ const main = async () => {
     name: project.name,
     description: project.description,
     codeUrl: project.codeUrl,
-    ysws: Object.fromEntries(project.stacks),
+    ysws: stackToYsws(project.stacks),
     demoUrl: project.demoUrl,
     creator: project.creator,
     country: project.country,

@@ -2,13 +2,13 @@
   "name": "internal-scripts",
   "version": "1.0.0",
   "description": "Generate embeddings for Hack Club projects",
-  "main": "generateEmbeddings.ts",
+  "main": "zzz_generateEmbeddings.ts",
   "scripts": {
-    "generate-embeddings": "ts-node generateEmbeddings.ts",
-    "build-graph": "ts-node buildGraph.ts",
-    "load-neo4j": "ts-node neo4jLoader.ts",
+    "generate-embeddings": "ts-node zzz_generateEmbeddings.ts",
+    "build-graph": "ts-node zzz_buildGraph.ts",
+    "load-neo4j": "ts-node zzz_neo4jLoader.ts",
     "build": "tsc",
-    "start": "node dist/generateEmbeddings.js"
+    "start": "node dist/zzz_generateEmbeddings.js"
   },
   "dependencies": {
     "dotenv": "^16.3.1",

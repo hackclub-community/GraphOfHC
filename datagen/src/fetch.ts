@@ -63,7 +63,7 @@ interface YswsEntry {
   country: string;
   createdAt: string;
 }
-const SHIPS_LAST_X_MONTHS = 2
+const SHIPS_LAST_X_MONTHS = 1
 const SHIPS_API_URL = "https://ships.hackclub.com/api/v2/ships"
 const SHIPS_SYNC_METADATA_KEY = "ships_sync_processed_ids"
 function md5(text: string): string {
@@ -85,55 +85,170 @@ const calculateDate = () => {
     const dateISO = dateXMonthsAgo.toISOString().split('T')[0] // Get only the date part (YYYY-MM-DD)
     return dateISO
 }
-const fetchShips = async (cursor: string | null, date: string) => {
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+const getRetryDelayMs = (response: Response, rawBody: string): number => {
+    const retryAfter = response.headers.get("retry-after")
+    if (retryAfter) {
+        const seconds = Number(retryAfter)
+        if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+        const retryDate = Date.parse(retryAfter)
+        if (Number.isFinite(retryDate)) return Math.max(0, retryDate - Date.now())
+    }
+    const match = rawBody.match(/Retry after (\d+) seconds?/i)
+    if (match) return Number(match[1]) * 1000
+    return 1000
+}
+
+const fetchShipsPage = async (cursor: string | null, date: string) => {
+    const params = new URLSearchParams({
+        "approved_at[gte]": date,
+        "sort": "approved_at",
+        "order": "desc",
+        "limit": "100",
+    })
+    // Only pass cursor on follow-up requests; the API rejects cursor=null
+    if (cursor !== null) params.set("cursor", cursor)
+
+    const url = `${SHIPS_API_URL}?${params.toString()}`
+    let response: Response
+    let rawBody: string
+    const MAX_ATTEMPTS = 6
+    for (let attempt = 1; ; attempt++) {
+        response = await fetch(url)
+        rawBody = await response.text()
+        const isTransient = response.status === 429 || response.status >= 500
+        if (isTransient && attempt < MAX_ATTEMPTS) {
+            const delayMs = response.status === 429
+                ? getRetryDelayMs(response, rawBody)
+                : Math.min(30000, 1000 * 2 ** (attempt - 1))
+            console.warn(`Ships API request returned ${response.status}; retrying in ${Math.ceil(delayMs / 1000)}s (attempt ${attempt}/${MAX_ATTEMPTS})...`)
+            await sleep(delayMs)
+            continue
+        }
+        break
+    }
+    if (!response.ok) {
+        throw new Error(`Ships API request failed (${response.status} ${response.statusText}): ${rawBody.slice(0, 500)}`)
+    }
+
+    let data: unknown
+    try {
+        data = JSON.parse(rawBody)
+    } catch {
+        throw new Error(`Ships API returned invalid JSON: ${rawBody.slice(0, 500)}`)
+    }
+
+    const payload = data as { data?: unknown; pagination?: { has_more?: unknown; next_cursor?: unknown } }
+    if (!Array.isArray(payload.data) || !payload.pagination || typeof payload.pagination !== "object") {
+        throw new Error(`Unexpected Ships API response shape: ${rawBody.slice(0, 500)}`)
+    }
+    return {
+        ships: payload.data as ShipProject[],
+        hasMore: payload.pagination.has_more === true,
+        nextCursor: typeof payload.pagination.next_cursor === "string" ? payload.pagination.next_cursor : null,
+    }
+}
+const fetchShips = async (date: string) => {
     const shipData: ShipProject[] = []
-  const response = await fetch(`${SHIPS_API_URL}?cursor=${cursor}&approved-at[gte]=${date}&sort=approved-at&order=desc&limit=100`)
-  const data = await response.json()
-  const hasMore = data.pagination.has_more
-  const nextCursor = data.pagination.next_cursor
-  shipData.push(...data.data)
-  if (hasMore) {
-    const moreData = await fetchShips(nextCursor, date)
-    shipData.push(...moreData)
-  }
-  return shipData
+    let cursor: string | null = null
+    const seenCursors = new Set<string>()
+    while (true) {
+        const page = await fetchShipsPage(cursor, date)
+        shipData.push(...page.ships)
+        if (!page.hasMore) break
+        if (!page.nextCursor) {
+            throw new Error("Ships API reported has_more=true but did not return next_cursor")
+        }
+        if (seenCursors.has(page.nextCursor)) {
+            throw new Error("Ships API returned a repeated next_cursor; aborting pagination")
+        }
+        seenCursors.add(page.nextCursor)
+        cursor = page.nextCursor
+    }
+    return shipData
 }
 const fetchShipsProjects = async () => {
     const date = calculateDate()
-    const shipsProjects = await fetchShips(null, date)
+    const shipsProjects = await fetchShips(date)
     return shipsProjects
 }
+const deriveNameFromUrl = (codeUrl: string, fallback: string): string => {
+    try {
+        const parsed = new URL(codeUrl)
+        const segment = parsed.pathname.split("/").filter(Boolean).pop()
+        return segment || parsed.hostname || fallback
+    } catch {
+        const parts = codeUrl.split("/").filter(Boolean)
+        return parts[parts.length - 1] || fallback
+    }
+}
+
+const parseShipHours = (hours: unknown): number | null => {
+    if (hours === null || hours === undefined || hours === "") return null
+    const value = Number(hours)
+    return Number.isFinite(value) ? value : null
+}
+
 const stackShipsProjects = (shipsProjects: ShipProject[]): stackedShips[] => {
     //What it does it check for duplicate projects based on code_url and stacks them together with their hours
     const stacked: stackedShips[] = []
     const projectMap = new Map<string, stackedShips>()
+    let skippedNoUrl = 0
+    let skippedNoProgram = 0
+    let skippedInvalidHours = 0
     for (const project of shipsProjects) {
-        if (projectMap.has(project.code_url)) {
-            const existingProject = projectMap.get(project.code_url)!
-            existingProject.hours += project.hours
-            if(existingProject.stacks.get(project.program.name) !== undefined) {
-                existingProject.stacks.set(project.program.name, existingProject.stacks.get(project.program.name)! + project.hours)
-            }else{
-                existingProject.stacks.set(project.program.name, project.hours)
+        const codeUrl = typeof project.code_url === "string" ? project.code_url.trim() : ""
+        if (!codeUrl) {
+            skippedNoUrl++
+            continue
+        }
+        const programName = typeof project.program?.name === "string" && project.program.name.length > 0
+            ? project.program.name
+            : null
+        const hours = parseShipHours(project.hours)
+        if (programName === null) skippedNoProgram++
+        if (hours === null) skippedInvalidHours++
+
+        const existingProject = projectMap.get(codeUrl)
+        if (existingProject) {
+            if (hours !== null) existingProject.hours += hours
+            if (programName !== null && hours !== null) {
+                existingProject.stacks.set(programName, (existingProject.stacks.get(programName) ?? 0) + hours)
             }
         } else {
+            const name = typeof project.name === "string" && project.name.trim().length > 0
+                ? project.name
+                : deriveNameFromUrl(codeUrl, project.id)
             const newProject: stackedShips = {
                 ...project,
-                stacks: new Map<string, number>()
+                code_url: codeUrl,
+                name,
+                description: project.description ?? "",
+                demo_url: project.demo_url ?? project.archive?.demo_url ?? "",
+                hours: hours ?? 0,
+                stacks: new Map<string, number>(),
             }
-            newProject.stacks.set(project.program.name, project.hours)
-            projectMap.set(project.code_url, newProject)
+            if (programName !== null && hours !== null) {
+                newProject.stacks.set(programName, hours)
+            }
+            projectMap.set(codeUrl, newProject)
             stacked.push(newProject)
         }
+    }
+    if (skippedNoUrl > 0 || skippedNoProgram > 0 || skippedInvalidHours > 0) {
+        console.warn(`Skipped ships with missing data: no code_url=${skippedNoUrl}, no program=${skippedNoProgram}, invalid hours=${skippedInvalidHours}`)
     }
     return stacked
 }
 const main = async () => {
+    console.log(`Fetching projects from Ships API for the last ${SHIPS_LAST_X_MONTHS} months...`)
     const [shipsProjects, processedShipIds] = await Promise.all([
         fetchShipsProjects(),
         getProcessedShipIds(),
     ])
     // Only process ships that have not been counted in a previous run
+    console.log(`Fetched ${shipsProjects.length} projects from Ships API, filtering out ${processedShipIds.size} already processed projects...`)
     const unseenShips = shipsProjects.filter(ship => !processedShipIds.has(ship.id))
     const stackedShips = stackShipsProjects(unseenShips)
     const codeUrlsMD5 = stackedShips.map(ship => md5(ship.code_url))
@@ -144,6 +259,8 @@ const main = async () => {
     const existingProjectsMapWithNewShips = new Map<string, stackedShips>() // <-- These will be updated with new ships
     const inDbCodeUrls = existingProject.map(project => project.codeUrl)
     const inDbIdMap = existingProject.map(project => project.recordId)
+    console.log(`Found ${existingProject.length} existing projects in the database that match the fetched projects by code_url.`)
+
     for (const ship of stackedShips) {
         const url = ship.code_url?.trim() ?? ""
         const matchesById = inDbIdMap.includes(ship.id)
@@ -182,7 +299,7 @@ const main = async () => {
 
         }
     }
-
+    console.log(`Identified ${newProjects.length} new projects to insert and ${existingProjectsMapWithNewShips.size} existing projects to update with new ships.`)
     // Mass insert all new projects in a single query
     if (newProjects.length > 0) {
         const projectsToInsert = newProjects.map(project => {
@@ -201,7 +318,7 @@ const main = async () => {
         })
         await db.insert(schema.projects).values(projectsToInsert).onConflictDoNothing().execute()
     }
-
+    console.log(`Inserted ${newProjects.length} new projects into the database.`)
     // Mass update existing projects that received new ships in a single query
     if (existingProjectsMapWithNewShips.size > 0) {
         const updates = [...existingProjectsMapWithNewShips.entries()].map(([codeUrl, ship]) => ({
@@ -215,7 +332,7 @@ const main = async () => {
             WHERE p.code_url = data.code_url
         `)
     }
-
+console.log(`Updated ${existingProjectsMapWithNewShips.size} existing projects with new ships in the database.`)
     // Persist the IDs currently in the fetch window so they are not counted again
     const processedWindowIds = shipsProjects.length > 0
         ? [...new Set(shipsProjects.map(ship => ship.id))]
@@ -228,11 +345,12 @@ const main = async () => {
             set: { value: processedWindowIds },
         })
         .execute()
-
+        console.log(`Persisted ${processedWindowIds.length} processed ship IDs to prevent double-counting in future runs.`)
     // Log the run summary (gzipped + base64 encoded for varchar storage)
     const logMessage = `Upserted project with new ships, New projects = ${newProjects.length}, Total projects which had new ships=${existingProjectsMapWithNewShips.size}`
     const compressedLogMessage = gzipSync(logMessage).toString("base64")
     await db.insert(schema.logs).values({ message: compressedLogMessage }).execute()
+    return
 }
 
 export { main }

@@ -132,7 +132,7 @@ function runMain(): void {
     `      Hierarchy: ${hierarchy.communityCount} communities, ${hierarchy.leafCommunityIds.length} leaves, max depth ${Math.max(...hierarchy.depth)} (${formatDuration(Date.now() - t)}).`
   );
 
-  // Per-node project radii use the same hours-based formula as generateRenderData.ts.
+  // Per-node project radii use the same hours-based formula as zzz_generateRenderData.ts.
   // Keep a tiny positive floor for layout geometry so zero-hour projects still collide cleanly.
   const MIN_LAYOUT_RADIUS = 0.01;
   const projectRadii = new Float64Array(graph.nodeIndexToId.length);
