@@ -1,74 +1,140 @@
-import 'dotenv/config';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
-import { createReadStream, readFileSync } from 'fs';
-import { createInterface } from 'node:readline';
-import { createGunzip } from 'node:zlib';
-import { env, exit } from 'node:process';
+import { config as loadEnv } from "dotenv";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { createReadStream, existsSync } from "fs";
+import * as path from "path";
+import { createInterface } from "node:readline";
+import { createGunzip } from "node:zlib";
+import { env, exit } from "node:process";
 import * as schema from "@constellation/db";
+
+loadEnv();
+if (!env.DATABASE_URL) {
+  const candidates = [
+    path.resolve(process.cwd(), ".env"),
+    path.resolve(process.cwd(), "scripts", ".env"),
+    path.resolve(process.cwd(), "..", ".env"),
+  ];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    loadEnv({ path: candidate });
+    if (env.DATABASE_URL) break;
+  }
+}
+
+const SHIPS_FILE_PATH = [
+  path.resolve(process.cwd(), "generated", "ships.ndjson.gz"),
+  path.resolve(process.cwd(), "scripts", "..", "generated", "ships.ndjson.gz"),
+  path.resolve(process.cwd(), "..", "generated", "ships.ndjson.gz"),
+].find((candidate) => existsSync(candidate));
+
 const pool = postgres(env.DATABASE_URL!, {
-  
   onnotice: (notice) => {
-    if (notice.code === "54000" && notice.message === "word is too long to be indexed") return;
+    if (
+      notice.code === "54000" &&
+      notice.message === "word is too long to be indexed"
+    ) {
+      return;
+    }
     console.log(notice);
   },
 });
 export const db = drizzle({ client: pool });
 
-const YSWS_FILE_PATH = "../generated/ysws_entries.json";
-const SHIPS_FILE_PATH = "../generated/ships.ndjson.gz";
 const PG_INSERT_BATCH_SIZE = 5000;
-interface YswsEntry {
-  id: number;
-  ysws: string;
-  code_url: string | null;
-  description: string;
-  demo_url: string;
-  hours: string;
-  name: string;
-}
+const REPLACE = process.argv.includes("--replace");
 
 interface ShipsArchiveEntry {
   id: string;
+  name: string | null;
+  description: string | null;
+  program: {
+    id?: string | null;
+    name?: string | null;
+  } | null;
   code_url: string | null;
+  canonical_code_url?: string | null;
+  demo_url: string | null;
+  archive?: {
+    code_url?: string | null;
+    demo_url?: string | null;
+  } | null;
   author: {
     display_name: string | null;
     github_username: string | null;
   } | null;
   country: {
-    name: string;
+    name: string | null;
   } | null;
+  hours: number | string | null;
   approved_at: string | null;
   created_at: string | null;
+  updated_at?: string | null;
 }
 
-interface ShipData {
+interface AggregatedProject {
+  recordId: string;
+  name: string;
+  description: string;
+  codeUrl: string;
+  demoUrl: string;
   creator: string;
   country: string;
-  createdAt: string;
+  createdAt: Date;
+  stacks: Map<string, number>;
+  representativeTime: number;
 }
 
-const main = async () => {
-  let yswsEntries: YswsEntry[] = [];
-  console.log("Reading ysws_entries.json file...");
+const deriveNameFromUrl = (codeUrl: string, fallback: string): string => {
   try {
-    const data = readFileSync(YSWS_FILE_PATH, 'utf-8');
-    yswsEntries = JSON.parse(data);
-  } catch (error) {
-    console.error("Error reading or parsing the JSON file:", error);
+    const parsed = new URL(codeUrl);
+    const segment = parsed.pathname.split("/").filter(Boolean).pop();
+    return segment || parsed.hostname || fallback;
+  } catch {
+    const parts = codeUrl.split("/").filter(Boolean);
+    return parts[parts.length - 1] || fallback;
+  }
+};
+
+const parseShipTimestamp = (ship: ShipsArchiveEntry): number => {
+  const raw = ship.approved_at ?? ship.created_at;
+  const time = raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(time) ? time : Date.now();
+};
+
+const buildProjectMetadata = (
+  ship: ShipsArchiveEntry,
+  codeUrl: string,
+  createdAt: Date
+) => ({
+  recordId: ship.id,
+  name:
+    ship.name?.trim() ||
+    deriveNameFromUrl(codeUrl, ship.id) ||
+    ship.id,
+  description: ship.description ?? "",
+  codeUrl,
+  demoUrl: ship.demo_url ?? ship.archive?.demo_url ?? "",
+  creator: ship.author?.display_name ?? ship.author?.github_username ?? "",
+  country: ship.country?.name ?? "",
+  createdAt,
+});
+
+const main = async () => {
+  if (!env.DATABASE_URL) {
+    console.error("DATABASE_URL is not set");
     exit(1);
   }
-  console.log("YSWS Entries parsed successfully");
+  if (!SHIPS_FILE_PATH) {
+    console.error("Could not find generated/ships.ndjson.gz");
+    exit(1);
+  }
 
-  console.log("Reading ships.ndjson.gz archive...");
-  const shipsById = new Map<string, ShipData>();
-  const shipsByUrl = new Map<string, ShipData>();
-  const entriesById = new Set(yswsEntries.map((entry) => String(entry.id)));
-  const entriesByUrl = new Set(
-    yswsEntries
-      .map((entry) => entry.code_url?.trim())
-      .filter((url): url is string => Boolean(url))
-  );
+  console.log(`Reading ${path.basename(SHIPS_FILE_PATH)} archive...`);
+  const projectMap = new Map<string, AggregatedProject>();
+  let totalShips = 0;
+  let skippedNoUrl = 0;
+  let skippedInvalidHours = 0;
 
   const shipsLines = createInterface({
     input: createReadStream(SHIPS_FILE_PATH).pipe(createGunzip()),
@@ -77,70 +143,93 @@ const main = async () => {
 
   for await (const line of shipsLines) {
     if (!line.trim()) continue;
+    totalShips++;
 
     const ship = JSON.parse(line) as ShipsArchiveEntry;
-    const url = ship.code_url?.trim() ?? "";
-    const matchesById = entriesById.has(ship.id);
-    const matchesByUrl = Boolean(url) && entriesByUrl.has(url);
-    if (!matchesById && !matchesByUrl) continue;
+    if (typeof ship.id !== "string" || ship.id.length === 0) continue;
 
-    const shipData: ShipData = {
-      creator: ship.author?.display_name ?? ship.author?.github_username ?? "",
-      country: ship.country?.name ?? "",
-      createdAt: ship.approved_at ?? ship.created_at ?? "",
-    };
+    const codeUrl = ship.code_url?.trim() ?? "";
+    if (!codeUrl) {
+      skippedNoUrl++;
+      continue;
+    }
 
-    if (matchesById && !shipsById.has(ship.id)) {
-      shipsById.set(ship.id, shipData);
+    const timestamp = parseShipTimestamp(ship);
+    const createdAt = new Date(timestamp);
+    const metadata = buildProjectMetadata(ship, codeUrl, createdAt);
+
+    let project = projectMap.get(codeUrl);
+    if (!project) {
+      project = {
+        ...metadata,
+        stacks: new Map<string, number>(),
+        representativeTime: timestamp,
+      };
+      projectMap.set(codeUrl, project);
+    } else if (timestamp >= project.representativeTime) {
+      // Match fetch's newest-first stacking: newest ship provides project metadata
+      Object.assign(project, metadata);
+      project.representativeTime = timestamp;
     }
-    if (matchesByUrl && !shipsByUrl.has(url)) {
-      shipsByUrl.set(url, shipData);
+
+    const programName = ship.program?.name?.trim();
+    const hours = Number(ship.hours);
+    if (!programName || ship.hours === null || ship.hours === undefined || !Number.isFinite(hours)) {
+      skippedInvalidHours++;
+      continue;
     }
+    project.stacks.set(programName, (project.stacks.get(programName) ?? 0) + hours);
   }
 
-  console.log(`Ships archive loaded: ${shipsById.size} matched by id, ${shipsByUrl.size} matched by code URL`);
-  console.log("Inserting data into Postgres...");
-  //Batch insert into Postgres 
-  for (let i = 0; i < yswsEntries.length; i += PG_INSERT_BATCH_SIZE) {
-    const data = yswsEntries.slice(i, i + PG_INSERT_BATCH_SIZE)
-    let dataToInsert = []
-    /* id: integer("id").primaryKey().generatedAlwaysAsIdentity().notNull(),
-    recordId: varchar("rec_id").notNull().unique(),
-    name: varchar("name", { length: 255 }).notNull(),
-    description: varchar("description").notNull(),
-    codeUrl: varchar("code_url").notNull().unique(),
-    ysws: jsonb("ysws").notNull(), // In format {"ysws": hrs}
-    demoUrl: varchar("demo_url").notNull(),
-    embeddingsGenerated: boolean("embeddings_generated").notNull().default(false),
-    graphed: boolean("graphed").notNull().default(false),
-    rendered: boolean("rendered").notNull().default(false),
-    creator: varchar("creator").notNull(),
-    country: varchar("country").notNull(),
-    createdAt: timestamp("created_at").notNull(), */
-    console.log(`Inserting batch ${Math.floor(i / PG_INSERT_BATCH_SIZE) + 1} of ${Math.ceil(yswsEntries.length / PG_INSERT_BATCH_SIZE)} into Postgres...`)
-    for (const entry of data) {
-      const shipData =
-        shipsById.get(String(entry.id)) ??
-        shipsByUrl.get(entry.code_url?.trim() ?? "");
-      const pgEntry = {
-        recordId: String(entry.id),
-        name: entry.name,
-        ysws: { [entry.ysws]: entry.hours },
-        codeUrl: entry.code_url ?? "",
-        description: entry.description,
-        demoUrl: entry.demo_url,
-        creator: shipData?.creator ?? "",
-        country: shipData?.country ?? "",
-        createdAt: new Date(shipData?.createdAt || Date.now())
-      }
-      dataToInsert.push(pgEntry)
-    }
-    await db.insert(schema.projects).values(dataToInsert).onConflictDoNothing().execute();
-    console.log(`Batch ${Math.floor(i / PG_INSERT_BATCH_SIZE) + 1} inserted successfully.`);
-  }
-}
+  const projectsToInsert = [...projectMap.values()].map((project) => ({
+    recordId: project.recordId,
+    name: project.name,
+    description: project.description,
+    codeUrl: project.codeUrl,
+    ysws: Object.fromEntries(project.stacks),
+    demoUrl: project.demoUrl,
+    creator: project.creator,
+    country: project.country,
+    createdAt: project.createdAt,
+  }));
 
-main().catch((error) => {
-  console.error("Failed to push data to Postgres:", error);
-  exit(1);
-});
+  console.log(
+    `Parsed ${totalShips} ships -> ${projectsToInsert.length} unique projects ` +
+      `(skipped ${skippedNoUrl} ships without code_url, ${skippedInvalidHours} ship contributions with missing/invalid program or hours)`
+  );
+
+  if (REPLACE) {
+    console.log("--replace set: clearing existing projects data...");
+    await pool`
+      TRUNCATE TABLE projects RESTART IDENTITY CASCADE
+    `;
+    console.log("Cleared projects (and cascaded embeddings/graph rows).");
+  }
+
+  console.log("Inserting projects into Postgres...");
+  const totalBatches = Math.ceil(projectsToInsert.length / PG_INSERT_BATCH_SIZE);
+  for (let i = 0; i < projectsToInsert.length; i += PG_INSERT_BATCH_SIZE) {
+    const batch = projectsToInsert.slice(i, i + PG_INSERT_BATCH_SIZE);
+    const batchNumber = Math.floor(i / PG_INSERT_BATCH_SIZE) + 1;
+    console.log(
+      `Inserting batch ${batchNumber}/${totalBatches} (${batch.length} projects)...`
+    );
+    await db
+      .insert(schema.projects)
+      .values(batch)
+      .onConflictDoNothing()
+      .execute();
+    console.log(`Batch ${batchNumber}/${totalBatches} inserted successfully.`);
+  }
+
+  console.log(`Done. Inserted up to ${projectsToInsert.length} projects from archive.`);
+};
+
+main()
+  .catch((error) => {
+    console.error("Failed to push data to Postgres:", error);
+    exit(1);
+  })
+  .finally(async () => {
+    await pool.end();
+  });

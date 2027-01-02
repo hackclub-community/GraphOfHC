@@ -60,3 +60,7 @@ export const graphMetadata = pgTable("graph_metadata",{
     key: varchar("key").notNull().primaryKey(),
     value: jsonb("value")
 })
+export const logs = pgTable("logs",{
+  timestamp: timestamp("timestamp", {}).notNull().primaryKey().defaultNow(),
+  message: varchar("message").notNull()
+})

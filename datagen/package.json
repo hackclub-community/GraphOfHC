@@ -1,0 +1,12 @@
+{
+  "name": "@constellation/data",
+  "version": "1.0.0",
+  "description": "",
+  "license": "ISC",
+  "author": "",
+  "main": "index.js",
+  "private": "true",
+  "dependencies": {
+    "@types/node": "^25.9.13"
+  }
+}

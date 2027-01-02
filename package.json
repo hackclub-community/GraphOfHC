@@ -6,7 +6,8 @@
   "workspaces": [
     "web",
     "db",
-    "scripts"
+    "scripts",
+    "datagen"
   ],
   "scripts": {
     "dev": "npm run dev --workspace @constellation/web",
